@@ -4,6 +4,7 @@ pragma solidity ^0.8.25;
 import {Test, console} from "forge-std/Test.sol";
 import "../src/ZKNOX_falcon1024_core.sol";
 import "../src/ZKNOX_NTT_falcon1024.sol";
+import {hashToPointNormS1c, _f1600Resident} from "../src/ZKNOX_falcon_core8.sol";
 
 /// gas breakdown of the Falcon-1024 core (not part of the functional tests)
 contract Prof1024 {
@@ -21,9 +22,9 @@ contract Prof1024 {
         uint256 g0 = gasleft();
         (, uint256 n2) = _s2NormCompact1024(s2);
         uint256 g1 = gasleft();
-        uint256[] memory s1 = falconProduct1024(s2, ntth);
+        (uint256[] memory s1,) = falconProduct1024(s2, ntth);
         uint256 g2 = gasleft();
-        norm = n2 + hashToPointNormS1_1024(salt, msg_, helper, s1);
+        norm = n2 + hashToPointNormS1c(salt, msg_, helper, s1, 1024);
         uint256 g3 = gasleft();
         return (g0 - g1, g1 - g2, g2 - g3, g0 - g3, norm);
     }
@@ -45,7 +46,7 @@ contract Prof1024 {
         _f10FwB(A, tb);
         g[2] = x - gasleft();
         x = gasleft();
-        _f10ProdW(A, h, tb);
+        _f10ProdSub(A, h, tb + 4096);
         g[3] = x - gasleft();
         x = gasleft();
         _f10ProdInvB(A, tb + 2048);
@@ -53,8 +54,9 @@ contract Prof1024 {
         x = gasleft();
         _f10ProdInvA(A);
         g[5] = x - gasleft();
+        uint256[] memory o = new uint256[](64);
         x = gasleft();
-        _f10ProdA0Inv(A);
+        _f10ProdA0Inv(A, o);
         g[6] = x - gasleft();
     }
 
@@ -111,7 +113,7 @@ contract Profile1024Test is Test {
         console.log("A0 ", g[0]);
         console.log("A  ", g[1]);
         console.log("B  ", g[2]);
-        console.log("W  ", g[3]);
+        console.log("Sub", g[3]);
         console.log("B' ", g[4]);
         console.log("A' ", g[5]);
         console.log("A0'", g[6]);

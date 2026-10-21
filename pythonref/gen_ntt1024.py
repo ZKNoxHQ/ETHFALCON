@@ -26,15 +26,14 @@ FWM, INVM = S.FWM, S.INVM
 
 B_NTT, LOG_NTT, _ = S.analyze(S.spec_ntt(S.NTT_BARS))
 B_INTT, LOG_INTT, _ = S.analyze(S.spec_intt(S.INTT_PRE, S.INTT_RED))
-B_PROD, LOG_PROD, _ = S.analyze(S.spec_product(S.PROD_FWBARS, S.PROD_PRE, S.PROD_RED))
+B_PROD, LOG_PROD, _ = S.analyze(S.spec_product(S.PROD_PRE, S.PROD_RED))
 # the aligned forward passes are shared: same biases in both chains
 assert B_NTT[:7] == B_PROD[:7]
 FWK = B_NTT  # 512 .. 1
 INVK = B_INTT[:9]  # 1 .. 256
 INV512 = B_INTT[9]
-PFWK = B_PROD[7:10]  # 4, 2, 1
-PINVK = B_PROD[10:19]
-PINV512 = B_PROD[19]
+PINVK = B_PROD[7:13]  # 8 .. 256
+PINV512 = B_PROD[13]
 
 
 def rep8(v):
@@ -92,7 +91,13 @@ C("_F10_SB", (0xFFFFFFFF << 32) | (0xFFFFFFFF << 160))
 C("_F10_SC", sum(0xFFFF << (64 * i) for i in range(4)))
 C("_F10_SD", sum(0xFFFF0000 << (64 * i) for i in range(4)))
 C("_F10_H64", ((1 << 64) - 1) << 64)
-C("_F10_CPL", rep8(S.CPL))
+# key range check on sixteen 16-bit fields: a field >= q has bit 15 or 14 set, or bit 14 of
+# (field & 0x3fff) + 2^14 - q
+C("_F10_K_HI", sum(0xC000 << (16 * i) for i in range(16)))
+C("_F10_K_LO", sum(0x3FFF << (16 * i) for i in range(16)))
+C("_F10_K_CQ", sum(((1 << 14) - q) << (16 * i) for i in range(16)))
+C("_F10_K_B14", sum(0x4000 << (16 * i) for i in range(16)))
+
 
 
 def spread(x):
@@ -105,11 +110,12 @@ def spread(x):
 
 
 def gather(x):
-    """8 lanes (values < 2^16) -> half word of 8 fields of 16 bits"""
+    """8 lanes (values < 2^16) -> half word of 8 fields of 16 bits: each step pulls the odd
+    group down next to the even one, the vacated upper half of the pair masked off"""
     return [
-        f"{x} := or(and({x}, _F10_SC), shr(16, and({x}, shl(32, _F10_SC))))",
-        f"{x} := or(and({x}, _F10_SA), shr(32, and({x}, shl(64, _F10_SA))))",
-        f"{x} := or(and({x}, _F10_L64), shr(64, and({x}, shl(128, _F10_L64))))",
+        f"{x} := and(or({x}, shr(16, {x})), _F10_M0246)",
+        f"{x} := and(or({x}, shr(32, {x})), _F10_M0145)",
+        f"{x} := and(or({x}, shr(64, {x})), _F10_LO128)",
     ]
 
 
@@ -347,15 +353,6 @@ def inv_kernel(pre, red, ks, tb_off):
     return L
 
 
-def pointwise():
-    terms = [f"and(mul(W, {'and(V, 0xffff)' if j == 0 else f'and(shr({16 * j}, V), 0xffff)'}), _F10_LN{j})" for j in range(8)]
-    return [
-        "V := shr(ks, mload(kp))",
-        f"W := or(or(or({terms[0]}, {terms[1]}), or({terms[2]}, {terms[3]})), or(or({terms[4]}, {terms[5]}), or({terms[6]}, {terms[7]})))",
-        RED("W"),
-    ]
-
-
 def fw_A0(check):
     k = FWK[0]
     return [
@@ -525,38 +522,40 @@ function _f10InvA0(uint256[] memory A, uint256[] memory out) pure {{
     }}
 }}
 
-/// @dev product kernel inside each word: forward t = 4, 2, 1, pointwise by the compact key
-///      (one REDC, R^-1 left on the values), inverse t = 1, 2, 4
-function _f10ProdW(uint256[] memory A, uint256[] memory h, uint256 tb) pure {{
+/// @dev product kernel, two words per iteration: word w is a residue mod X^8 - zeta_w (the seven
+///      aligned layers) and is multiplied by the key in the same form, read from the key word u
+///      holding the residues 2u and 2u + 1 interleaved (field 2j + s = coefficient j of residue
+///      2u + s: the even fields are the key lanes of word 2u, the odd ones those of word 2u + 1).
+///      Per word: a Barrett brings the lanes below 2q, the 512-bit product by the key lanes is
+///      split into its low word (lane k = the products with m + j = k) and its high word (the
+///      lanes falling off the top: the wrap, times zeta) with hi = mulmod(W, K, 2^256 - 1) - lo
+///      - [mm < lo]; REDC(hi) * zeta R + lo, REDC (R^-1 left on the values, compensated in the
+///      fold). Returns nonzero iff a field of the key is >= q (the kernel sums eight products
+///      per lane and needs the key canonical; the caller then rejects).
+function _f10ProdSub(uint256[] memory A, uint256[] memory h, uint256 zp) pure returns (uint256 bad) {{
     assembly ("memory-safe") {{
         let p := add(A, 32)
-        // forward entries as in _f10FwW, the inverse ones 2,048 bytes further
-        let t1 := add(tb, 256)
-        let t2 := add(tb, 512)
-        let t3 := add(tb, 1024)
         let kp := add(h, 32)
-        let ks := 0
-        for {{ let e := add(p, 0x1000) }} lt(p, e) {{ p := add(p, 32) }} {{
-{indent(["let W := mload(p)", "let V", "let lo", "let d", *fw_kernel(S.PROD_FWBARS, PFWK), *pointwise(), *inv_kernel(S.PROD_PRE, S.PROD_RED, PINVK[0:3], 2048), "mstore(p, W)"], 12)}
-            t1 := add(t1, 2)
-            t2 := add(t2, 4)
-            t3 := add(t3, 8)
-            kp := add(kp, shr(2, ks))
-            ks := xor(ks, 128)
+        for {{ let e := add(p, 0x1000) }} lt(p, e) {{ p := add(p, 64) }} {{
+{indent(["let C := mload(kp)", "bad := or(bad, or(and(C, _F10_K_HI), and(add(and(C, _F10_K_LO), _F10_K_CQ), _F10_K_B14)))", "let W := mload(p)", BAR("W"), "let K := and(C, _F10_M16)", "let lo := mul(W, K)", "let hi := mulmod(W, K, not(0))", "hi := sub(sub(hi, lo), lt(hi, lo))", RED("hi"), "W := add(lo, mul(hi, shr(240, mload(zp))))", RED("W"), "mstore(p, W)", "W := mload(add(p, 32))", BAR("W"), "K := and(shr(16, C), _F10_M16)", "lo := mul(W, K)", "hi := mulmod(W, K, not(0))", "hi := sub(sub(hi, lo), lt(hi, lo))", RED("hi"), "W := add(lo, mul(hi, shr(240, mload(add(zp, 2)))))", RED("W"), "mstore(add(p, 32), W)"], 12)}
+            zp := add(zp, 4)
+            kp := add(kp, 32)
         }}
     }}
 }}
 """
-    body += passB("_f10ProdInvB", "inverse t = 8, 16, 32 of the product", gs_octet(ld1, st1, TWB, PINVK[3:6], red_flags(S.PROD_RED, (8, 16, 32))))
-    body += passA("_f10ProdInvA", "inverse t = 64, 128, 256 of the product", aligned_A(INVM, PINVK[6:9], False, red_flags(S.PROD_RED, (64, 128, 256))))
+    body += passB("_f10ProdInvB", "inverse t = 8, 16, 32 of the product", gs_octet(ld1, st1, TWB, PINVK[0:3], red_flags(S.PROD_RED, (8, 16, 32))))
+    body += passA("_f10ProdInvA", "inverse t = 64, 128, 256 of the product", aligned_A(INVM, PINVK[3:6], False, red_flags(S.PROD_RED, (64, 128, 256))))
     body += f"""
-/// @dev last inverse layer of the product: t = 512 with 1024^-1 and R folded, lanes stored
-///      as 3q + 6144 - s1_i
-function _f10ProdA0Inv(uint256[] memory A) pure {{
+/// @dev last inverse layer of the product: t = 512 with 128^-1 and R folded (lanes < 2q),
+///      stored as 2q - s1_i (in (0, 2q]) and gathered into the compact result (sixteen
+///      16-bit fields per word, coefficient order): two lane words per output word
+function _f10ProdA0Inv(uint256[] memory A, uint256[] memory out) pure {{
     assembly ("memory-safe") {{
         let p := add(A, 32)
-        for {{ let e := add(p, 0x800) }} lt(p, e) {{ p := add(p, 32) }} {{
-{indent(["let x := mload(p)", "let y := mload(add(p, 0x800))", f"let s := mul(add(x, y), {hex(S.CNR)})", RED("s"), "mstore(p, sub(_F10_CPL, s))", f"s := mul(sub(add(x, {BQ8(PINV512)}), y), {hex(S.DNR)})", RED("s"), "mstore(add(p, 0x800), sub(_F10_CPL, s))"], 12)}
+        let op := add(out, 32)
+        for {{ let e := add(p, 0x800) }} lt(p, e) {{ p := add(p, 64) }} {{
+{indent(["let x := mload(p)", "let y := mload(add(p, 0x800))", f"let s := mul(add(x, y), {hex(S.CNR)})", RED("s"), "s := sub(_F10_Q8x2, s)", *gather("s"), "let lo := s", f"s := mul(sub(add(x, {BQ8(PINV512)}), y), {hex(S.DNR)})", RED("s"), "s := sub(_F10_Q8x2, s)", *gather("s"), "let hi := s", "x := mload(add(p, 32))", "y := mload(add(p, 0x820))", f"s := mul(add(x, y), {hex(S.CNR)})", RED("s"), "s := sub(_F10_Q8x2, s)", *gather("s"), "mstore(op, or(lo, shl(128, s)))", f"s := mul(sub(add(x, {BQ8(PINV512)}), y), {hex(S.DNR)})", RED("s"), "s := sub(_F10_Q8x2, s)", *gather("s"), "mstore(add(op, 0x400), or(hi, shl(128, s)))", "op := add(op, 32)"], 12)}
         }}
     }}
 }}
@@ -595,26 +594,32 @@ function falconINTT1024(uint256[] memory a) pure returns (uint256[] memory out) 
     _f10InvA0(A, out);
 }}
 
-/// @notice s1 = INTT(NTT(s2) o h) for Falcon-1024: s2 compact and canonical (64 words of
-///         16-bit fields), h the compact NTT-domain key (16-bit fields, not range-checked).
-///         Result PACKED on eight 32-bit lanes per word (coefficient 8w + j in lane j of
-///         word w), each lane holding 3q + 6144 - x with x <= {LOG_PROD[-1][1]} congruent to s1_i,
-///         the term the norm sampler of ZKNOX_falcon1024_core.sol adds to a hash candidate.
-function falconProduct1024(uint256[] memory s2, uint256[] memory h) pure returns (uint256[] memory A) {{
+/// @notice s1 = INTT(NTT(s2) o NTT(h)) for Falcon-1024: s2 compact and canonical (64 words of
+///         16-bit fields), h the key in the SUBRING form of the seven aligned layers (the 128
+///         residues h mod X^8 - zeta_w, zeta_2u = psirev[64 + u] and zeta_2u+1 = -zeta_2u,
+///         fields below q: the caller range-checks them), word u of the key holding the
+///         residues 2u and 2u + 1 interleaved: field 2j + s (bits 32j + 16s ..) = coefficient
+///         j of residue 2u + s. The key fields must be below q: badKey is nonzero otherwise
+///         (the result is then meaningless and the caller rejects). Result in compact form (64 words,
+///         coefficient order), each field holding 2q - x with x < 2q congruent to s1_i
+///         (x <= {LOG_PROD[-1][1]}), the term the norm sampler of ZKNOX_falcon1024_core.sol
+///         adds to a reduced hash candidate.
+function falconProduct1024(uint256[] memory s2, uint256[] memory h) pure returns (uint256[] memory out, uint256 badKey) {{
     require(s2.length == 64 && h.length == 64, "compact length");
     bytes memory tw = _F10_TW;
     uint256 tb;
     assembly ("memory-safe") {{
         tb := add(tw, 32)
     }}
-    A = new uint256[](128);
+    uint256[] memory A = new uint256[](128);
     _f10ProdA0(s2, A);
     _f10FwA(A);
     _f10FwB(A, tb);
-    _f10ProdW(A, h, tb);
+    badKey = _f10ProdSub(A, h, tb + 4096);
     _f10ProdInvB(A, tb + 2048);
     _f10ProdInvA(A);
-    _f10ProdA0Inv(A);
+    out = new uint256[](64);
+    _f10ProdA0Inv(A, out);
 }}
 """
 
@@ -639,18 +644,23 @@ function falconProduct1024(uint256[] memory s2, uint256[] memory h) pure returns
 //   forward  A0 t = 512 | A t = 256, 128, 64 (word octets i + 8k) | B t = 32, 16, 8
 //            (eight consecutive words) | W t = 4, 2, 1 inside the word (SWAR)
 //   inverse  W' t = 1, 2, 4 | B' t = 8, 16, 32 | A' t = 64, 128, 256 | A0' t = 512 folded
-//            (INTT: 1024^-1 = sums * {hex(S.CN)}, differences * {hex(S.DN)}; product: the
-//            pointwise R as well, {hex(S.CNR)} and {hex(S.DNR)})
+//            (INTT: 1024^-1 = sums * {hex(S.CN)}, differences * {hex(S.DN)})
+//   product  A0, A, B, then Sub: each word is a residue mod X^8 - zeta_w and is multiplied
+//            in that ring by the key given in the same form (no in-word layers, no pointwise;
+//            key word u = the residues 2u, 2u + 1 interleaved, the 512-bit product mul /
+//            mulmod by 2^256 - 1 split into the low word and the wrap), then B', A', A0'
+//            with 128^-1 and the kernel's R folded ({hex(S.CNR)}, {hex(S.DNR)})
 // Biases, Barretts (M = 21) and REDC locality come from the exact per-coefficient bound
 // analysis of pythonref/sched1024.py (actual twiddle of every butterfly); maxima:
 {sched}
 // Twiddle table: forward then inverse, 1,024 big-endian uint16 each, entries in
-// Montgomery form (x R mod q), read by unaligned mload at running pointers.
+// Montgomery form (x R mod q), read by unaligned mload at running pointers; then the 128
+// subring constants zeta_w R mod q (zeta_2i = psi_rev[64 + i], zeta_2i+1 = -psi_rev[64 + i]).
 pragma solidity ^0.8.25;
 
 {consts}
 
-bytes constant _F10_TW = hex"{table_hex(FWM)}{table_hex(INVM)}";
+bytes constant _F10_TW = hex"{table_hex(FWM)}{table_hex(INVM)}{table_hex(S.ZETAM)}";
 {body}"""
 
 

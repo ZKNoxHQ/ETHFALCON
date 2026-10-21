@@ -5,7 +5,8 @@
   "description": "Reference vectors from @noble/post-quantum (Falcon) for the Solidity transforms",
   "scripts": {
     "ntt1024": "node gen_ntt1024_vectors.mjs",
-    "check-falcon1024-kat": "node check_falcon1024_kat.mjs"
+    "check-falcon512-kat": "node check_falcon_kat.mjs 512",
+    "check-falcon1024-kat": "node check_falcon_kat.mjs 1024"
   },
   "dependencies": {
     "@noble/post-quantum": "0.7.1",

@@ -354,3 +354,219 @@ lane.
   des candidats < 2¹⁶ ; le produit garantit s1 ≤ 19 540.
 - Le planning exact s'appliquerait aussi à Falcon-512 ; non fait.
 
+
+## ADR-010 — Helper Keccak-f[1600] : rotation en deux opcodes, lanes résidentes sur la pile
+
+**Contexte**
+Après ADR-009, les 17 à 19 permutations de Falcon-1024 font 60 % du verify
+(40 134 gas l'appel chaud). ADR-006 avait conclu que l'arithmétique du tour est
+au minimum et que la marge est dans la machine à pile : par tour, 75 accès
+mémoire (deux lectures et une écriture par lane) et 29 rotations à quatre
+opcodes.
+
+**Décision**
+1. ρ se fait en deux opcodes, `shr(64 − r, X)` : les copies 0..2 du mot en
+   sortent valides, ce qui est exactement ce que garantissait la forme à quatre
+   opcodes. Le suivi des copies (re-réplication des lanes tous les trois tours,
+   des mots θ à chaque tour) ne change pas.
+2. Neuf lanes vivent sur la pile pendant toute la permutation, sous les deux
+   constantes de réplication : celles que ρπ lit avant que χ ne les récrive
+   (diagonale x + y ≡ 0 mod 5 et ligne y = 4), lues par DUP, la nouvelle valeur
+   prenant la case de l'ancienne. La disposition
+   `[ret][lanes][K64][KREP][mots θ][lanes de la ligne]` est stable d'un tour à
+   l'autre ; le budget de profondeur (DUP16, SWAP16) limite à neuf lanes, placées
+   selon le moment où chaque ligne les lit.
+3. Les ordres d'émission (mots θ, lanes d'une ligne, sorties de χ) sont cherchés
+   par permutations sur le coût statique, une fois par sorte de tour, au lieu
+   d'être fixés à la main.
+4. L'interface du helper ne change pas (800, 801, éponge) ; seul le code hash
+   lié par `ZKNOX_falcon8` et `ZKNOX_falcon1024` change.
+
+**Conséquences**
+- 33 015 gas par permutation (−17,4 %) ; Falcon-1024 1 185 222 → 1 067 038 sur
+  le KAT 0, Falcon-512 650 210 → 587 642. Le helper fait 19 200 octets (puis
+  32 829 gas et 21 531 octets avec dix lanes et cinq lanes mises à jour en
+  place, code hash `0xcb38a39a…`).
+- Les permutations restent la moitié du verify Falcon-1024 ; ce qui reste par
+  tour est le minimum de cette représentation (θ : 25 lectures, χ : dix DUP par
+  ligne, re-réplication 14 gas par mot). Un tour nettement moins cher demande
+  une autre représentation de l'état, pas un meilleur ordonnancement.
+- Les variantes antérieures restent reproductibles par options du générateur
+  (`RHO2=0`, `RES=0`), la vérification passe toujours par le mini-EVM.
+
+## ADR-011 — Falcon-1024 : sampler à seize candidats sur champs de 16 bits, produit rendu en forme compacte
+
+**Contexte**
+Le sampler d'ADR-009 travaillait par huit candidats dépliés en lanes de 32 bits
+pour pouvoir ajouter 3q + 6144 − s1_i (17 bits), avec un dépliage de 18 opcodes
+par groupe et une 17ᵉ lane traitée à part ; ~130 k gas de glue pour ~1 100
+candidats.
+
+**Décision**
+1. Le produit rend s1 en forme compacte (64 mots de seize champs de 16 bits,
+   ordre des coefficients), chaque champ valant 2q − x avec x < 2q congru à s1_i.
+   La dernière couche inverse regroupe les lanes (trois étapes de cinq opcodes).
+2. Le sampler prend seize candidats (quatre lanes) par groupe et reste sur des
+   champs de 16 bits : rejets retirés par masques (jusqu'à deux), t mod q par
+   l'estimation du quotient ⌊(⌊t/4096⌋ + 1)/3⌋ − [t ≥ 8192] (q = 3·2¹² + 1) et un
+   −q conditionnel, même réduction sur la somme t' + c_i < 3q, repli en
+   |centré|, seize carrés sommés par deux multiplications.
+3. Les lanes qu'un bloc laisse après ses groupes de quatre sont copiées devant
+   l'état ; le bloc suivant les lit dans son premier groupe. Plus de chemin
+   spécial pour la 17ᵉ lane.
+4. Le modèle 256 bits (`pythonref/model_sampler1024.py`) rejoue les deux niveaux
+   (groupe, planning par blocs) contre la définition scalaire ; le fuzz Foundry
+   compare au sampler à quatre candidats conservé dans le test.
+
+**Conséquences**
+- Verify KAT 0 1 067 038 → 1 057 215, moyenne 1 082 370 → 1 065 456 ; la glue du
+  sampler passe de ~130 k à ~105 k, le regroupement du produit coûte ~7 k. Le
+  gain net est modeste : le coût par candidat est maintenant dans
+  l'ordonnancement via-IR du corps du groupe (~1 000 gas pour ~160 opérations
+  Yul), pas dans l'algorithme.
+- `falconProduct1024` change de forme de sortie (64 mots au lieu de 128) ; tout
+  consommateur du produit doit lire 2q − x sur champs de 16 bits.
+- Le sampler suppose c_i ∈ (0, 2q] et des candidats < 2¹⁶ ; le produit garantit
+  x ≤ 19 540 (`sched1024.py`, borne de sortie du repli 2q − 1).
+- Même schéma applicable au sampler de Falcon-512 (`ZKNOX_falcon_core8.sol`) ;
+  non fait.
+
+## ADR-012 — Falcon-1024 : produit dans les sous-anneaux X⁸ − ζ_w, clé en forme partielle
+
+**Contexte**
+Après ADR-011, le noyau intra-mot du produit (trois couches aller, pointwise,
+trois couches inverse, sept REDC) coûte 198 k gas, soit 1 550 par mot, dont la
+moitié en DUP/SWAP/PUSH de via-IR. Un générateur de bytecode aurait réduit cette
+moitié ; l'algèbre permettait mieux.
+
+**Décision**
+1. Le produit ne descend plus sous la couche t = 8 : après les sept couches
+   alignées, le mot w est le résidu de s2 modulo X⁸ − ζ_w (ζ_{2i} = ψ_rev[64+i],
+   ζ_{2i+1} = −ψ_rev[64+i], vérifié par `model_ntt1024.py` contre la transformée
+   complète). La clé est donnée dans la même forme (`ntth` = les sept couches
+   alignées de NTT appliquées à h, `model_ntt1024.ref_fw7`), et chaque mot est
+   multiplié dans son sous-anneau : huit produits SWAR du mot par un champ de
+   clé, accumulés décalés de j lanes, les lanes qui sortent en haut (le repli
+   × ζ) gardées à part, deux REDC, le R⁻¹ du noyau replié dans la dernière
+   couche avec 128⁻¹ (sept couches inverses). 605 gas par mot.
+2. La clé doit être canonique (champs < q) : le noyau somme huit produits par
+   lane. `falcon1024_norm` la vérifie et renvoie la norme maximale sinon
+   (`verify` rend faux). Un champ ≥ q n'est pas un encodage de clé valide.
+3. `sched1024.py` modélise le noyau comme une étape (« sub ») de l'analyse de
+   bornes ; la recherche des réductions de l'inverse repart de la sortie du
+   noyau (≤ 2,95q) et garde les Barrett des sommes à t = 32 et t = 256.
+
+**Conséquences**
+- Produit 327 k → 207 k gas, verify KAT 0 1 057 215 → 943 160 (puis 901 909
+  avec le sampler sans branche et le helper à dix lanes).
+- Changement de format de la clé Falcon-1024 (`ntth`) : tout encodeur de clé
+  doit produire la forme partielle (`gen_falcon1024_vectors.py` le fait,
+  `test/falcon1024_vectors.json` est régénéré) ; une clé en domaine NTT complet
+  n'est plus acceptée telle quelle.
+- Le même découpage s'applique à Falcon-512 (`gen_ntt8.py`, `ZKNOX_falcon8`,
+  noyau de 100 k) avec le même changement de format de clé ; fait (ADR-013),
+  qui change aussi l'ordre des champs de la clé des deux vérifieurs.
+- Le niveau 7 est le bon : un sous-anneau de 16 coefficients quadruple le coût
+  des produits pour une couche de moins, un sous-anneau de 4 ne permet pas de
+  multiplier les deux moitiés d'un mot par des scalaires différents en un MUL.
+
+## ADR-013 — Falcon-512 dans les sous-anneaux ; noyau par produit 512 bits, clé entrelacée
+
+**Contexte**
+ADR-012 laissait Falcon-512 sur le noyau intra-mot (trois couches, pointwise,
+trois couches : 160 k gas pour le produit) et notait que le découpage en
+sous-anneaux s'y appliquait, mais que le format de la clé du vérifieur en
+production changerait. Sur Falcon-1024, le noyau par sous-anneau coûtait encore
+605 gas par mot : huit produits SWAR du mot par un champ de clé, chacun
+accumulé décalé de j lanes avec un accumulateur de repli pour les lanes qui
+sortent en haut — 15 MUL et une trentaine de décalages et d'additions.
+
+**Décision**
+1. Falcon-512 passe au même découpage : six couches alignées (t = 256 … 8), le
+   mot w est le résidu de s2 modulo X⁸ − ζ_w (ζ_{2u} = ψ_rev[32 + u],
+   ζ_{2u+1} = −ζ_{2u}), la clé est donnée dans cette forme et doit être
+   canonique (`_keyOutOfRange8`, `verify` rend faux sinon) ; 64⁻¹ et le R⁻¹ du
+   noyau sont repliés dans la dernière couche inverse. Sortie et sampler
+   inchangés.
+2. Le noyau des deux vérifieurs calcule le produit du mot W (huit lanes < 2q)
+   par les huit champs de clé posés sur des lanes de 32 bits K en deux
+   opcodes : `lo = mul(W, K)` donne les lanes k = Σ_{m+j=k} W_m K_j, le mot
+   haut du produit 512 bits, `hi = mulmod(W, K, 2²⁵⁶ − 1) − lo − [mm < lo]`,
+   donne le repli (Σ_{m+j=k+8}). Aucune retenue entre lanes : chaque lane est
+   une somme d'au plus huit produits < 2q·q < 2³², exactement la condition
+   que l'accumulateur précédent exigeait déjà (assertée par les modèles, qui
+   comparent les lanes de lo et hi aux sommes par lane). Puis REDC(hi) × ζ_w R
+   + lo, REDC ; 257 gas par mot.
+3. Pour que les champs de clé tombent sur des lanes de 32 bits sans
+   étalement (trois étapes de masques), le mot u de `ntth` porte les deux
+   résidus 2u et 2u + 1 entrelacés : champ 2j + s = coefficient j du résidu
+   2u + s. Les champs pairs sont les lanes de clé du mot 2u (`and`), les
+   impairs celles du mot 2u + 1 (`shr(16)`, `and`). Cet ordre vaut pour les
+   deux vérifieurs (`model_ntt8.pack_key`, `model_ntt1024.pack_key`).
+
+**Alternatives écartées**
+- Garder l'ordre compact naturel de la clé et étaler huit champs sur huit
+  lanes dans le noyau : ~12 opcodes par mot (~2 k gas sur Falcon-512, ~4,5 k
+  sur Falcon-1024) pour un format qui n'est de toute façon pas le domaine NTT.
+- Donner la clé déjà étalée sur des lanes de 32 bits : deux fois plus de
+  calldata (+1 024 / +2 048 octets, 16 gas l'octet).
+- Replier ζ dans une seconde copie de la clé (K' = ζK) pour économiser la
+  REDC du repli : double aussi la clé.
+- `mulmod(W, K, 2²⁵⁶ − c)` pour obtenir lo + c·hi d'un coup : c·hi déborde
+  des lanes de 32 bits pour tout représentant utile de ζ.
+
+**Conséquences**
+- `ZKNOX_falcon8.verify` 583 504 → 506 459 (−13,2 %), `ZKNOX_falcon1024.verify`
+  901 861 → 857 185 (−5,0 %) sur le KAT 0.
+- Changement de format de la clé Falcon-512 (`ntth`) : forme partielle
+  entrelacée au lieu du domaine NTT complet ; tout encodeur de clé doit la
+  produire (`pack_key(subring_key(h))` dans `model_ntt8.py`), une clé en
+  domaine NTT complet est refusée. La clé Falcon-1024 change d'ordre de
+  champs (vecteurs régénérés).
+- Le noyau est à ~35 opcodes par mot ; ce qui reste du coût du produit est
+  dans les couches alignées (six ou sept de chaque côté).
+
+## ADR-014 — Un seul sampler pour les deux vérifieurs, Falcon-512 sur l'analyse de bornes exacte
+
+**Contexte**
+Après ADR-013, le profil par fonction (py-evm, `pythonref/profile_evm.py`)
+donnait pour Falcon-512 : permutations 297 k, sampler 91 k, produit 76 k,
+norme de s2 12 k. Le sampler de Falcon-512 datait du vérifieur à quatre lanes
+(quatre candidats par groupe, un `switch` par groupe, quatre `mod`), 178 gas
+par candidat ; celui de Falcon-1024 (ADR-011, seize candidats sur champs de
+16 bits, sans branche) en coûte 72. Il prenait s1 en lanes de 32 bits
+(3q + 6144 − x), le second en champs de 16 bits (2q − x) : il fallait la forme
+compacte en sortie du produit Falcon-512, donc des lanes < 2q après le repli,
+ce que le schéma de biais fixes de `gen_ntt8.py` ne garantissait pas (< 3q).
+
+**Décision**
+1. `hashToPointNormS1c(salt, msg, helper, s1c, n)` dans `ZKNOX_falcon_core8.sol`
+   sert les deux vérifieurs ; les deux produits rendent la forme compacte
+   2q − x. Un seul sampler à maintenir et à modéliser (`model_sampler1024.py`
+   rejoue n = 512 et 1024).
+2. L'analyse de bornes par coefficient de Falcon-1024 (`sched1024.py`) devient
+   `sched.py`, paramétrée par n ; `gen_ntt8.py` en tire ses biais et ses
+   réductions (deux Barrett de sommes au lieu de cinq −4q conditionnels, pas
+   de Barrett après le noyau), et la sortie du repli est prouvée ≤ 1,435q.
+3. La vérification des champs de clé se fait dans le noyau, qui lit chaque
+   mot de clé : `falconProduct8` et `falconProduct1024` rendent `badKey`, le
+   cœur rejette si non nul (le résultat est alors sans signification, et il
+   n'est pas utilisé).
+4. `verify` prend ses tableaux en `calldata` et les copie par `calldatacopy` ;
+   l'ABI ne change pas.
+5. Les KAT NIST sont la référence des deux vérifieurs (ADR-008 étendu à
+   Falcon-512) : `gen_falcon_vectors.py n` décode les 100 vecteurs de chaque
+   fichier `.rsp` en entrées du vérifieur avec la norme exacte, les tests les
+   jouent tous, noble les re-vérifie.
+
+**Conséquences**
+- `ZKNOX_falcon8.verify` 506 459 → 446 992, `ZKNOX_falcon1024.verify`
+  857 185 → 845 839 ; 179 tests.
+- Hors permutations, il reste 135 k sur Falcon-512 (sampler 37 k, produit
+  76 k, norme de s2 12 k) et 271 k sur Falcon-1024 ; les permutations
+  (17 × 33 k, 9 × 33 k) sont les deux tiers des deux vérifieurs, et leur
+  nombre est fixé par la spécification.
+- Le profil montre que les passes NTT sont à ~30 opcodes par papillon-mot
+  (REDC de six opcodes, un MUL de twiddle, deux additions, une soustraction),
+  et le groupe du sampler à 267 opcodes dont 72 de DUP/SWAP : le reste des
+  gains côté Solidity est de l'ordre de 10 %.

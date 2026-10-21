@@ -1,5 +1,502 @@
 # VERSION.md — changelog
 
+## [unreleased] — 2026-10-21 — Falcon-1024 : sampler partagé avec Falcon-512, clé vérifiée dans le noyau, tableaux en calldata, outillage commun aux deux tailles — 857 185 → 845 839
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| `ZKNOX_falcon1024.verify`, KAT NIST 0 | 857 185 | **845 839** (−1,3 %) |
+| moyenne KAT 0..9 / maximum | 872 493 / 921 414 | **861 147** / 910 068 |
+| noyau Sub (128 mots, vérification de clé comprise) | 32 901 | 35 538 |
+| `ZKNOX_falcon8.verify` (branche `exp/pq-verifier-gas`, entrée ci-dessous) | 506 459 | **447 047** |
+
+179/179 tests, dont les 100 KAT NIST de chaque taille avec leur norme exacte.
+Les permutations font maintenant 67 % du vérifieur Falcon-1024 (560 661 sur
+832 065 dans son propre cadre d'appel) et 69 % de Falcon-512. Le gros de cette
+livraison est côté Falcon-512 (−59 k, son sampler) : entrées suivantes, fusion
+de la branche `exp/pq-verifier-gas`.
+
+### Sampler partagé (`hashToPointNormS1c`, ADR-014)
+Le sampler à seize candidats de Falcon-1024 (champs de 16 bits de bout en bout,
+sans branche) prend `n` en paramètre, vit dans `ZKNOX_falcon_core8.sol` et
+sert aussi Falcon-512 (dont il remplace le sampler à quatre candidats) ;
+`hashToPointNormS1_1024` et `_keyOutOfRange*` disparaissent ;
+`model_sampler.py` rejoue n = 512 et n = 1024.
+
+### Analyse de bornes paramétrique (`sched.py`)
+`sched1024.py` devient une instance de `sched.py`, l'analyse de bornes par
+coefficient paramétrée en n (`sched512.py` est l'autre) ; le rejeu lane par
+lane et les références scalaires passent dans `replay.py`, communs aux deux
+tailles (`model_ntt1024.py`, `model_ntt8.py`, `gen_falcon_vectors.py`).
+
+### Clé vérifiée dans le noyau
+La vérification des champs de clé (< q) est faite dans le noyau
+(`_f10ProdSub`), qui lit chaque mot de clé de toute façon (`badKey` en retour
+de `falconProduct1024`, `falcon1024_norm` rend la norme maximale) : plus de
+passe séparée (−4,5 k).
+
+### Entrée du vérifieur
+`verify` prend `s2` et `ntth` en `calldata` (ABI inchangée) et les copie en
+mémoire par un `calldatacopy` chacun, là où le décodeur ABI d'un paramètre
+`memory` copie mot à mot (−7,4 k).
+
+### KAT et outillage communs
+- `pythonref/gen_falcon_vectors.py n` remplace `gen_falcon1024_vectors.py` :
+  les 100 KAT NIST de chaque taille décodés en entrées du vérifieur avec la
+  norme exacte (`test/falcon1024_vectors.json` inchangé, `falcon512_vectors.json`
+  nouveau) ; `jsref/check_falcon_kat.mjs n` re-vérifie les triplets avec noble
+  (100/100 pour chaque taille).
+- `pythonref/profile_evm.py` : profil gas par fonction et par opcode d'un
+  appel `verify` exécuté dans py-evm (Cancun) sur la sortie de `forge build`,
+  attribution par la source map lissée (la source map via-IR attribue les
+  PUSH d'un littéral à la première fonction qui l'a utilisé) ; `--dump` imprime
+  la séquence d'opcodes exécutée. `pythonref/kat_calldata.py` produit le
+  calldata des KAT. Profil Falcon-1024 (KAT 0) : permutations 560 661,
+  sampler 73 928, noyau 35 538, A0 24 168, B' 23 711, norme s2 23 581,
+  A0' 20 610, B 19 785, A' 19 559, A 17 365.
+
+## [unreleased] — 2026-10-21 — Falcon-1024 : noyau à un MUL et un MULMOD par mot, clé entrelacée — 901 861 → 857 185
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| `ZKNOX_falcon1024.verify`, KAT NIST 0 | 901 861 | **857 185** (−5,0 %) |
+| moyenne KAT 0..9 / maximum | 917 169 / 966 090 | **872 493** / 921 414 |
+| produit s1, appel externe | 237 251 | 192 572 |
+| cœur, moyenne KAT 0..9 (`test/profile1024.t.sol`) | 888 004 | 843 328 |
+| dont produit / noyau Sub (128 mots) | 206 641 / 77 577 | **161 965** / **32 901** |
+
+174/174 tests. Le même noyau, et le découpage en sous-anneaux d'ADR-012,
+sont portés sur Falcon-512 sur la branche `exp/pq-verifier-gas` (583 504 →
+506 459, entrée « produit dans les sous-anneaux » ci-dessous).
+
+### Noyau à un MUL et un MULMOD par mot (ADR-013)
+Les huit produits du mot par un champ de clé, accumulés décalés de j lanes
+avec un accumulateur de repli (15 MUL, 14 décalages, 14 additions, 15
+extractions de champ), sont remplacés par le produit 512 bits du mot W par les
+huit champs de clé posés sur des lanes de 32 bits K : `lo = mul(W, K)` est
+l'accumulateur (lane k = les produits avec m + j = k), le mot haut est le repli
+(lane k = les produits avec m + j = k + 8), obtenu par
+`hi = mulmod(W, K, 2²⁵⁶ − 1) − lo − [mm < lo]` (l'identité de mulDiv). Les
+lanes restent séparées parce que chaque somme de huit produits < 2q·q tient
+dans 32 bits — la même condition que l'accumulateur d'avant, vérifiée par les
+modèles qui comparent les lanes de lo et hi aux sommes par lane. Puis
+REDC(hi) × ζ_w R + lo, REDC (l'analyse de bornes n'a pas besoin de Barrett
+après). 605 → 257 gas par mot, deux mots par itération.
+
+### Format de clé
+Pour que les champs de clé tombent directement sur des lanes de 32 bits, le
+mot u de `ntth` porte les deux résidus 2u et 2u + 1 entrelacés : le champ
+2j + s est le coefficient j du résidu 2u + s (champs pairs = lanes du mot 2u,
+impairs = mot 2u + 1 : un `and` ou un `shr` + `and`). La clé Falcon-1024
+change donc d'ordre de champs (`model_ntt1024.pack_key`, vecteurs régénérés) ;
+`test/falcon1024.t.sol` : `_completeKey` lit la forme entrelacée.
+
+## [unreleased] — 2026-10-21 — sampler sans branche, absorption par mots, helper à dix lanes résidentes — 943 160 → 901 861
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| `ZKNOX_falcon1024.verify`, KAT NIST 0 (`make bench`) | 943 160 | **901 861** |
+| moyenne KAT 0..9 / maximum | 951 401 / 1 004 013 | **917 169** / 966 090 |
+| hash-to-point + norme, moyenne KAT 0..9 (`test/profile1024.t.sol`) | 691 729 | 657 653 |
+| boucle des groupes du sampler, KAT 0 (sonde, hors permutations) | 110 952 | ~76 000 |
+| absorption d'un bloc, glue hors permutation | ~5 100 | ~2 700 |
+| une permutation, interface résidente (mini-EVM / appel chaud forge) | 33 015 / 33 182 | **32 829** / 32 996 |
+
+173/173 tests (174 avec le test de clé hors plage). Helper de 21 531 octets,
+code hash `0xcb38a39a…dfcf5e89`.
+
+### Sampler (`hashToPointNormS1_1024`)
+Plus aucun chemin scalaire : les champs rejetés sont retirés un par un dans une
+boucle (le plus bas d'abord, les bits de test restants redescendent avec les
+champs), quel que soit leur nombre ; le dernier groupe compte seulement les
+sorties qui restent (champs au-delà masqués). Les groupes à trois rejets ou plus
+(~10 % sur le KAT 0) passaient par la boucle candidat par candidat, qui coûtait
+~1,9 k contre ~0,9 k en SWAR ; les aiguillages via-IR coûtaient aussi.
+Une seule réduction au lieu de deux : −3q conditionnel sur t (t < 5q, seuil
+au-dessus de 2¹⁵ : bit 15 et bas de champ), puis t' + c_i < 5q réduit par
+l'estimation du quotient. Les quatre lanes d'un groupe sont prises chacune dans
+la copie déjà à sa position (les mots d'état portent quatre copies) : plus de
+décalages. `model_sampler1024.py` rejoue 0 à 16 rejets et les groupes qui
+débordent la 1 024ᵉ sortie, avec des déchets dans les champs non comptés de s1.
+
+### Absorption (`_absorbResident`, dans `ZKNOX_falcon_core8.sol`, partagée avec Falcon-512)
+Le tampon rembourré (0x1f, 0x80) est construit une fois (mcopy du sel et du
+message), et chaque bloc est absorbé par mots de 32 octets : une inversion
+d'octets pour quatre lanes au lieu d'une par lane (17 → 5).
+
+### Helper (`gen_keccak_helper.py`)
+- Dix lanes résidentes (lanes 21, 0, 9, 13, 18, 19, 20, 22, 23, 24, de la plus
+  profonde à la moins profonde) : le masque 64 bits de la re-réplication est un
+  PUSH8 (même gas qu'un DUP), ce qui libère la case de pile de la dixième lane ;
+  onze est hors budget (aucune lane lisible à la profondeur 11).
+- Les cinq lanes en mémoire que ρπ lit avant que χ ne les écrive sont mises à
+  jour en place ; seules les dix autres alternent entre les deux tampons, et la
+  mémoire du helper passe de 1 600 à 1 120 octets (−47 gas d'expansion par appel).
+
+## [unreleased] — 2026-10-21 — Falcon-1024 : produit dans les sous-anneaux X⁸ − ζ_w, plus de couches intra-mot — 1 057 215 → 943 160
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| `ZKNOX_falcon1024.verify`, KAT NIST 0 | 1 057 215 | **943 160** (−10,8 %) |
+| moyenne KAT 0..9 / maximum | 1 065 456 / 1 118 116 | **951 401** / 1 004 013 |
+| produit s1, appel externe | 359 087 | 237 911 |
+| cœur, moyenne KAT 0..9 (`test/profile1024.t.sol`) | 1 042 779 | 922 089 |
+| dont produit | 327 342 | **206 650** |
+| noyau par mot : W (t = 4, 2, 1, pointwise, t = 1, 2, 4) → Sub | 198 406 | **77 577** |
+
+173/173 tests, dont les 100 KAT NIST de Falcon-1024 avec la clé dans sa nouvelle
+forme, le produit contre `falconINTT1024(falconNTT1024(s2) ∘ NTT(h))` (la clé
+complétée par les trois couches intra-mot dans le test) en fuzz, et le rejet
+d'une clé à champ ≥ q.
+
+### Le produit (ADR-012)
+Après les sept couches alignées (t = 512 … 8), le mot w est le résidu de s2
+modulo X⁸ − ζ_w ; la clé est donnée dans la même forme (`ntth` = ces sept
+couches appliquées à h, `model_ntt1024.ref_fw7`), et chaque mot est multiplié
+dans son sous-anneau (`_f10ProdSub`) :
+- un Barrett met les lanes sous 1,5q ; les huit produits SWAR du mot par un
+  champ de clé (< q) sont accumulés décalés de j lanes (`shl(32j)`), les lanes
+  qui sortent en haut vont dans un accumulateur de repli (`shr(32(8 − j))`) ;
+  REDC du repli, × ζ_w R (table de 128 constantes à la suite des twiddles),
+  somme, REDC : 15 MUL par mot au lieu de 40, et presque pas de surcoût via-IR
+  (605 gas par mot pour ~175 opcodes) ;
+- la dernière couche inverse replie 128⁻¹ (sept couches) et le R⁻¹ du noyau
+  (`CNR`, `DNR` recalculés) ;
+- `sched1024.py` : étape « sub » de l'analyse de bornes (sortie ≤ 2,95q),
+  recherche de l'inverse relancée depuis t = 8 (Barrett des sommes à t = 32 et
+  t = 256 conservés, repli ≤ 1,254q < 2q) ; `model_ntt1024.py` vérifie
+  ζ_w = ±ψ_rev[64 + w/2] et rejoue le noyau SWAR (bornes des accumulateurs
+  assertées) contre INTT(NTT(s2) ∘ NTT(h)).
+
+### Format de clé
+`ntth` change : forme partielle (sept couches) au lieu du domaine NTT complet,
+champs canoniques exigés (`_keyOutOfRange1024`, norme maximale sinon).
+`gen_falcon1024_vectors.py` produit la nouvelle forme, les cas aléatoires ont
+des clés < q ; `test/falcon1024_vectors.json` régénéré.
+
+### Non fait ici
+- Falcon-512 (`gen_ntt8.py`, `ZKNOX_falcon8`) : même découpage, fait sur la
+  branche `exp/pq-verifier-gas` (entrée « produit dans les sous-anneaux »).
+
+## [unreleased] — 2026-10-21 — sampler Falcon-1024 à seize candidats sur champs de 16 bits, produit en forme compacte
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| `ZKNOX_falcon1024.verify`, KAT NIST 0 | 1 067 038 | **1 057 215** |
+| moyenne KAT 0..9 / maximum | 1 082 370 / 1 137 076 | **1 065 456** / 1 118 116 |
+| hash-to-point + norme (`make bench`, KAT 0) | 719 751 | 692 989 |
+| produit s1, appel externe | 360 881 | 359 087 |
+| cœur, moyenne KAT 0..9 (`test/profile1024.t.sol`) | 1 059 749 | 1 042 779 |
+| dont hash-to-point + norme | 716 102 | 691 728 |
+| dont produit (A0' 13 447 → 20 213, regroupement compris) | 319 937 | 327 342 |
+| `falconNTT1024` / `falconINTT1024` | 202 665 / 208 724 | 198 441 / 204 500 |
+
+Les deux lignes se lisent avec le helper de l'entrée suivante ; depuis
+l'origine de la branche (1 185 222) le verify KAT 0 perd 10,8 %. 173/173 tests.
+
+### Sampler (`hashToPointNormS1_1024`)
+Seize candidats par groupe (quatre lanes d'état), et tout reste sur des champs
+de 16 bits : plus de dépliage vers des lanes de 32 bits ni de 17ᵉ lane à part.
+- Rejets : zéro, un ou deux par groupe en SWAR (92,5 % des groupes), le champ
+  rejeté retiré par les deux masques tirés de son bit de test ; trois ou plus,
+  candidat par candidat.
+- t mod q sans Barrett : q = 3·2¹² + 1, donc ⌊(⌊t/4096⌋ + 1)/3⌋ − [t ≥ 8192]
+  vaut le quotient ou le quotient moins un, jamais plus ; t moins ce multiple
+  de q est < 2q, un −q conditionnel finit. La même réduction s'applique à la
+  somme t' + c_i < 3q.
+- Les seize carrés sont sommés par deux multiplications (champs pairs contre
+  champs impairs renversés et réciproquement, huit produits < 2²⁶ par coefficient
+  de 32 bits).
+- Les 17 lanes d'un bloc ne sont pas un multiple de quatre : les lanes restantes
+  (une à trois) sont copiées devant l'état (`uint256[28]`, l'état à +96) et le
+  bloc suivant y commence son premier groupe ; sur quatre blocs, 17 groupes.
+- `pythonref/model_sampler1024.py` : rejeu 256 bits du chemin groupé contre la
+  définition scalaire (20 000 groupes, bords de q, 2q, 6144/6145, déchets dans
+  les champs non comptés) et du planning par blocs avec lanes reportées (40
+  hash-to-point complets contre `hashlib.shake_256`).
+
+### Produit (`falconProduct1024`)
+Sortie en forme compacte (64 mots, ordre des coefficients), chaque champ valant
+2q − x avec x < 2q congru à s1_i (x ≤ 19 540, borne du planning) ; plus de
+−6144 ni de biais 3q. La dernière couche inverse regroupe deux mots de lanes par
+mot de sortie. Le regroupement 8 lanes → 8 champs se fait en trois étapes de
+cinq opcodes (`and(or(x, shr(k, x)), masque)`) au lieu de six, ce qui vaut
+aussi pour les sorties canoniques de `falconNTT1024` et `falconINTT1024`
+(−4 k chacune). `sched1024.py` : la borne de sortie du repli est 2q − 1 ;
+`model_ntt1024.py` vérifie lanes < 2q et congruence.
+
+### Tests
+`test/falcon1024.t.sol` : le fuzz différentiel du sampler construit le même s1
+(x < 2q, bords q, 2q − 1, 6144/6145) sous les deux formes, compacte pour le
+nouveau sampler et lanes 3q + 6144 − x pour la référence à quatre candidats
+conservée dans le test ; `_checkProduct` lit la forme compacte.
+
+### Essayé, non retenu
+- Conserver 3q + 6144 − s1 en lanes de 32 bits et déplier les candidats : c'est
+  le dépliage (18 opcodes et six constantes par huit candidats) que le passage
+  aux champs de 16 bits supprime.
+- Sortie canonique q − s1 (un −q conditionnel dans la dernière couche du
+  produit, 128 mots) : plus cher que la réduction de la somme < 3q dans le
+  sampler (69 groupes).
+
+## [unreleased] — 2026-10-21 — helper Keccak-f[1600] : rotations en deux opcodes, neuf lanes résidentes sur la pile — 39 967 → 33 015 par permutation
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| une permutation, interface résidente (mini-EVM `check_keccak_helper.py`) | 39 967 | **33 015** (−17,4 %) |
+| une permutation, interface propre (800 octets) | 40 948 | 33 992 |
+| SHAKE256 de 832 octets par l'entrée éponge (7 permutations) | 286 042 | 238 037 |
+| appel chaud mesuré par forge (`test/profile1024.t.sol`) | 40 134 | 33 182 |
+| `ZKNOX_falcon1024.verify`, KAT NIST 0 | 1 185 222 | **1 067 038** |
+| moyenne KAT 0..9 / maximum | 1 204 726 / 1 269 164 | 1 082 370 / 1 137 076 |
+
+Helper de 19 200 octets (23 846 avant), code hash
+`0x5fc0b50a…95f5345c`, mêmes trois interfaces (800, 801, éponge) ; `ZKNOX_falcon8`
+et `ZKNOX_falcon1024` lient le nouveau hash. 173/173 tests, dont la comparaison
+du helper à l'original Fireblocks sur les deux interfaces et les 100 KAT NIST
+de Falcon-1024.
+
+### Le générateur (`pythonref/gen_keccak_helper.py`)
+Par tour, de 1 665 à 1 350 gas, tout mesuré sur le mini-EVM :
+- **ρ en deux opcodes.** `shr(64 − r, X)` seul donne la rotation dans les
+  copies 0..2 (la copie 3 ne garde que les r bits bas de la rotation) : la
+  copie perdue par tour est la même qu'avec `shr(64, shl(r, X))`, les deux
+  opcodes de plus ne servaient à rien. −174 gas par tour (29 rotations), le
+  suivi des copies valides est inchangé (lanes re-répliquées tous les trois
+  tours, mots θ à chaque tour).
+- **Neuf lanes sur la pile.** Une lane (x, y) est lue par ρπ dans la ligne
+  2x + 3y mod 5 et récrite dans la ligne y ; quand la lecture précède l'écriture
+  (diagonale x + y ≡ 0, et toute la ligne y = 4), une seule case de pile suffit :
+  la lane y est lue par DUP (un SWAP éparpillerait les lanes de la ligne) et la
+  nouvelle valeur prend la place de l'ancienne quand χ la produit (SWAP, POP).
+  Plus de MLOAD en θ et en ρπ ni de MSTORE pour ces lanes. La pile est
+  `[ret][neuf lanes][K64][KREP][mots θ][lanes de la ligne]` : les constantes de
+  réplication restent à portée de DUP pendant tout le corps, et K64 est poussé à
+  nouveau (même gas, PUSH8) les rares fois où il ne l'est plus. Le budget de
+  profondeur limite à neuf lanes ; les cases peu profondes vont aux lanes lues
+  tard dans une ligne (lanes de la ligne 4, lues en b₄), la plus profonde à la
+  lane 21, lue dans la dernière ligne une fois les mots θ consommés.
+- **Mots θ consommés** par SWAP dans la dernière ligne (plus de cinq POP).
+- **Ordres cherchés.** L'ordre des cinq mots θ, l'ordre de construction des
+  lanes d'une ligne et l'ordre des cinq sorties de χ sont choisis parmi toutes
+  les permutations pour l'émission la moins chère (les DUP, SWAP et POP
+  dépendent de la disposition), une fois par sorte de tour et de ligne, puis
+  réutilisés (le code d'un tour ne dépend que de la parité des tampons et de la
+  re-réplication).
+- État en mémoire à l'offset 0 (plus de mémoire vide devant lui, −85 gas
+  d'expansion par appel).
+Les options d'avant restent accessibles (`RHO2=0`, `RES=0`, `RESL=…`,
+`CHI`, `RP`, `DORD`).
+
+### Essayé, non retenu
+- Lire les lanes résidentes par SWAP : les lanes de la ligne s'éparpillent, χ
+  duplique davantage et les restes se dépilent par SWAP ; 36 244 contre 35 791
+  sans lanes résidentes.
+- La rotation complète (sept opcodes) pour les mots θ : avec la copie 3 partielle
+  que laisse `shr(64 − r)`, le OR de la rotation complète ramène des déchets dans
+  la copie 2 ; les mots θ gardent donc `shr(63)` et une re-réplication.
+- Dix lanes résidentes : la case de profondeur 10 n'est atteignable par aucune
+  lane (DUP16 depuis les lectures de la dernière ligne).
+- Un motif de complément de lanes sans lane de rate (pour supprimer les douze
+  NOT d'entrée et de sortie de l'interface résidente) : recherche exhaustive
+  sur les 2²⁵ motifs, aucun point fixe à 7 NOT hors des lanes 0..16, les motifs
+  à 9 NOT coûtent plus que les 180 gas qu'ils épargneraient par appel.
+
+## [unreleased] — 2026-10-21 — sampler à seize candidats, analyse de bornes exacte, clé vérifiée dans le noyau, tableaux en calldata, KAT NIST sur `ZKNOX_falcon8` — 506 459 → 447 047
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| `ZKNOX_falcon8.verify`, KAT NIST (`make bench`) | 506 459 | **447 047** (−11,7 %) |
+| dont sampler (`hashToPointNormS1c`, profil py-evm) | 91 004 | **37 293** |
+| dont produit (A, B, Sub, B', A') | 75 855 | 76 073 |
+
+158/158 tests, dont les 100 KAT NIST de Falcon-512 avec leur norme exacte.
+Les permutations font maintenant 69 % du vérifieur (296 829 sur 432 476 dans
+son propre cadre d'appel). Depuis `ZKNOX_falcon_fused` (726 912) : −38,5 %.
+
+### Sampler (`hashToPointNormS1c`, ADR-014)
+Le sampler à seize candidats de Falcon-1024 (champs de 16 bits de bout en bout,
+sans branche : rejets retirés par masques, t mod q par l'estimation du
+quotient ⌊(⌊t/4096⌋ + 1)/3⌋ − [t ≥ 8192] et un −q conditionnel, repli en
+|centré|, seize carrés sommés par deux multiplications, lanes restantes d'un
+bloc copiées devant l'état) prend `n` en paramètre et remplace celui de
+Falcon-512, qui testait quatre candidats à la fois avec un `switch` par groupe
+et quatre `mod` par groupe : 178 gas par candidat contre 72. Il prend s1 en
+forme compacte (champs 2q − x, x < 2q). `model_sampler.py` rejoue n = 512 et
+n = 1024 (0 à 16 rejets, groupes qui débordent la nᵉ sortie, planning par
+blocs avec lanes reportées) contre la définition scalaire.
+
+### Produit en forme compacte, bornes exactes (`gen_ntt8.py`)
+- `falconProduct8` rend 32 mots compacts (champs 2q − x, x < 2q), le format du
+  sampler : la dernière couche replie les lanes en champs de 16 bits (gather,
+  demi-mot OR-é dans le mot de sortie).
+- Les biais et les réductions viennent de l'analyse de bornes par coefficient
+  avec le twiddle réel de chaque papillon (`sched.py`, paramétrée en n ;
+  `sched512.py` en est l'instance, `python3 pythonref/sched512.py --search`
+  relance le placement) : aller 2q,2q,2q,3q,3q,3q ; retour 3q, 6q, 12q
+  (Barrett des sommes), 6q, 9q (Barrett), repli 2q, sortie ≤ 1,435q. Avant :
+  −4q conditionnel sur les sommes des cinq couches, et un Barrett après le
+  noyau ; le noyau sort à ≤ 2,855q sans. `model_ntt8.py` rejoue le schéma lane
+  par lane avec `replay.py` (références scalaires et rejeu communs aux deux
+  tailles).
+- La vérification des champs de clé (< q) est faite dans le noyau, qui lit
+  chaque mot de clé de toute façon (`badKey` en retour de `falconProduct8`,
+  `falcon_norm8` rend la norme maximale) : plus de passe séparée (−2,3 k).
+
+### Entrée du vérifieur
+`verify` prend `s2` et `ntth` en `calldata` (ABI inchangée) et les copie en
+mémoire par un `calldatacopy` chacun, là où le décodeur ABI d'un paramètre
+`memory` copie mot à mot (−3,6 k).
+
+### KAT NIST
+Les 100 vecteurs KAT round 3 de Falcon-512 (`test/falcon512-KAT.rsp`, déjà
+dans le dépôt mais joués seulement sur le vérifieur de référence, et sur dix
+vecteurs) passent par `ZKNOX_falcon8.verify` avec leur norme exacte
+(`falcon_norm8`, nouvelle) : `pythonref/gen_falcon_vectors.py 512` écrit
+`test/falcon512_vectors.json` (KAT décodés en entrées du vérifieur, clé en
+forme partielle entrelacée, plus 12 cas aléatoires avec la norme du modèle
+scalaire) ; noble (`falcon512.verify`) re-vérifie les triplets, 100/100.
+
+### Outillage
+- `pythonref/profile_evm.py` : profil gas par fonction et par opcode d'un
+  appel `verify` exécuté dans py-evm (Cancun) sur la sortie de `forge build`,
+  attribution par la source map lissée (la source map via-IR attribue les
+  PUSH d'un littéral à la première fonction qui l'a utilisé) ; `--dump` imprime
+  la séquence d'opcodes exécutée. `pythonref/kat_calldata.py` produit le
+  calldata des KAT.
+- `test/ntt8.t.sol` : fuzz contre `INTT(NTT(s2) ∘ NTT(h))`, champs de clé ≥ q
+  signalés ; `test/falcon8.t.sol` : sampler contre la norme scalaire sur tout
+  le domaine de s1 et toutes les longueurs de message, KAT altérés.
+
+## [unreleased] — 2026-10-21 — produit dans les sous-anneaux X⁸ − ζ_w, noyau à un MUL et un MULMOD par mot, clé en forme partielle entrelacée — 583 504 → 506 459
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| `ZKNOX_falcon8.verify`, KAT NIST (`make bench`) | 583 504 | **506 459** (−13,2 %) |
+| `falconProduct8` (`test/ntt8.t.sol`) | 160 066 | **79 793** |
+
+153/153 tests. En deux temps : le découpage en sous-anneaux seul donne 528 802
+(noyau à huit MUL : −54 702), le noyau mul/mulmod −22 343 de plus.
+
+### Le produit dans les sous-anneaux (ADR-013, `gen_ntt8.py`)
+Après les six couches alignées (t = 256 … 8), le mot w est le résidu de s2
+modulo X⁸ − ζ_w (ζ_{2u} = ψ_rev[32 + u], ζ_{2u+1} = −ζ_{2u}) ; la clé est
+donnée dans la même forme et chaque mot est multiplié dans son sous-anneau
+(`_fw8Sub`) : plus de couches intra-mot (t = 4, 2, 1 aller et retour) ni de
+pointwise. La dernière couche inverse replie 64⁻¹ (six couches) et le R⁻¹ du
+noyau (sommes × 10924 = 1024R, différences × 8850 = inv[1]·1024R). Sortie
+inchangée (lanes 3q + 6144 − s1_i), sampler inchangé. `model_ntt8.py` :
+`ref_fw6`, `ref_inv6`, `subring_key`, `pack_key`, noyau rejoué mot par mot
+avec les bornes des lanes assertées (pire cas statique : huit produits
+< 2q·q par lane, deux REDC locales, entrée Barrett < 2²³), produits contre
+INTT(NTT(a) ∘ NTT(h)).
+
+### Noyau à un MUL et un MULMOD par mot
+Les huit produits du mot par un champ de clé, accumulés décalés de j lanes
+avec un accumulateur de repli (15 MUL, 14 décalages, 14 additions, 15
+extractions de champ), sont remplacés par le produit 512 bits du mot W par les
+huit champs de clé posés sur des lanes de 32 bits K : `lo = mul(W, K)` est
+l'accumulateur (lane k = les produits avec m + j = k), le mot haut est le repli
+(lane k = les produits avec m + j = k + 8), obtenu par
+`hi = mulmod(W, K, 2²⁵⁶ − 1) − lo − [mm < lo]` (l'identité de mulDiv). Les
+lanes restent séparées parce que chaque somme de huit produits < 2q·q tient
+dans 32 bits — la même condition que l'accumulateur d'avant, vérifiée par le
+modèle qui compare les lanes de lo et hi aux sommes par lane. Puis
+REDC(hi) × ζ_w R + lo, REDC, Barrett. 605 → 257 gas par mot, deux mots par
+itération.
+
+### Format de clé
+Pour que les champs de clé tombent directement sur des lanes de 32 bits, le
+mot u de `ntth` porte les deux résidus 2u et 2u + 1 entrelacés : le champ
+2j + s est le coefficient j du résidu 2u + s (champs pairs = lanes du mot 2u,
+impairs = mot 2u + 1 : un `and` ou un `shr` + `and`). `ntth` passe donc du
+domaine NTT complet à cette forme partielle, champs canoniques exigés
+(`_keyOutOfRange8`, `verify` rend faux sinon ; une clé en domaine NTT complet
+n'est plus acceptée). Clé KAT recalculée (`pkcSub` dans `test/falcon8.t.sol`
+et `test/Benchmarks.t.sol`, `pack_key(subring_key(h))` de `model_ntt8.py`).
+
+### Tests
+- `test/ntt8.t.sol` : `falconProduct8(s2, sub6(h))` contre
+  `INTT(NTT(s2) ∘ NTT(h))` des transformées packées, `sub6` = les six couches
+  alignées en scalaire à partir de ψ = 49 (ψ_rev[i] = ψ^brv9(i)), packées dans
+  la forme entrelacée ; fuzz.
+- `test/falcon8.t.sol` : KAT avec `pkcSub`, décision de `falcon_core8` contre
+  `falcon_core` (clé complète) sur entrées aléatoires, rejet d'un champ de clé
+  ≥ q, la clé en domaine complet refusée.
+- `test/Benchmarks.t.sol` : les 32 slots de `pkcSub` sont chauffés avant la
+  mesure du vérifieur à huit lanes, comme ceux de `pkc` le sont par les
+  vérifieurs mesurés avant lui (sinon +64 000 de SLOAD froids dans la mesure).
+
+## [unreleased] — 2026-10-21 — helper Keccak-f[1600] : rotations en deux opcodes, dix lanes résidentes sur la pile, absorption par mots — 650 210 → 583 504
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| une permutation, interface résidente (mini-EVM `check_keccak_helper.py`) | 39 967 | **32 829** (−17,9 %) |
+| appel chaud mesuré par forge | 40 134 | 32 996 |
+| `ZKNOX_falcon8.verify`, KAT NIST (`make bench`) | 650 210 | **583 504** (−10,3 %) |
+
+Helper de 21 531 octets (23 846 avant), code hash `0xcb38a39a…dfcf5e89`,
+mêmes trois interfaces (800, 801, éponge), lié par `ZKNOX_falcon8` ;
+comparaison à l'original Fireblocks sur les deux interfaces inchangée.
+(Développé sur la branche `exp/falcon1024`, où les dix-sept permutations de
+Falcon-1024 pèsent plus encore ; les figures Falcon-1024 sont dans sa
+version de ce fichier.)
+
+### Le générateur (`pythonref/gen_keccak_helper.py`)
+Par tour, de 1 665 à 1 350 gas, tout mesuré sur le mini-EVM :
+- **ρ en deux opcodes.** `shr(64 − r, X)` seul donne la rotation dans les
+  copies 0..2 (la copie 3 ne garde que les r bits bas de la rotation) : la
+  copie perdue par tour est la même qu'avec `shr(64, shl(r, X))`, les deux
+  opcodes de plus ne servaient à rien. −174 gas par tour (29 rotations), le
+  suivi des copies valides est inchangé (lanes re-répliquées tous les trois
+  tours, mots θ à chaque tour).
+- **Dix lanes sur la pile.** Une lane (x, y) est lue par ρπ dans la ligne
+  2x + 3y mod 5 et récrite dans la ligne y ; quand la lecture précède l'écriture
+  (diagonale x + y ≡ 0, et toute la ligne y = 4), une seule case de pile suffit :
+  la lane y est lue par DUP (un SWAP éparpillerait les lanes de la ligne) et la
+  nouvelle valeur prend la place de l'ancienne quand χ la produit (SWAP, POP).
+  Plus de MLOAD en θ et en ρπ ni de MSTORE pour ces lanes. Le masque 64 bits
+  de la re-réplication est un PUSH8 (même gas qu'un DUP), ce qui libère la
+  case de pile de la dixième lane (lanes 21, 0, 9, 13, 18, 19, 20, 22, 23, 24,
+  de la plus profonde à la moins profonde) ; onze est hors budget.
+- **Cinq lanes mises à jour en place.** Les cinq lanes en mémoire que ρπ lit
+  avant que χ ne les écrive n'alternent plus entre les deux tampons ; seules
+  les dix autres le font, et la mémoire du helper passe de 1 600 à 1 120
+  octets.
+- **Mots θ consommés** par SWAP dans la dernière ligne (plus de cinq POP).
+- **Ordres cherchés.** L'ordre des cinq mots θ, l'ordre de construction des
+  lanes d'une ligne et l'ordre des cinq sorties de χ sont choisis parmi toutes
+  les permutations pour l'émission la moins chère (les DUP, SWAP et POP
+  dépendent de la disposition), une fois par sorte de tour et de ligne.
+- État en mémoire à l'offset 0.
+Les options d'avant restent accessibles (`RHO2=0`, `RES=0`, `RESL=…`,
+`CHI`, `RP`, `DORD`).
+
+### Absorption (`_absorbResident`)
+Le tampon rembourré (0x1f, 0x80) est construit une fois (mcopy du sel et du
+message), et chaque bloc est absorbé par mots de 32 octets : une inversion
+d'octets pour quatre lanes au lieu d'une par lane (17 → 5). Signature
+`_absorbResident(st, salt, message, helper)`.
+
+### Essayé, non retenu
+- Lire les lanes résidentes par SWAP : les lanes de la ligne s'éparpillent, χ
+  duplique davantage et les restes se dépilent par SWAP.
+- La rotation complète (sept opcodes) pour les mots θ : avec la copie 3 partielle
+  que laisse `shr(64 − r)`, le OR de la rotation complète ramène des déchets dans
+  la copie 2 ; les mots θ gardent donc `shr(63)` et une re-réplication.
+- Un motif de complément de lanes sans lane de rate (pour supprimer les douze
+  NOT d'entrée et de sortie de l'interface résidente) : recherche exhaustive
+  sur les 2²⁵ motifs, aucun point fixe à 7 NOT hors des lanes 0..16, les motifs
+  à 9 NOT coûtent plus que les 180 gas qu'ils épargneraient par appel.
+
 ## [unreleased] — 2026-09-16 — `make bench` : Falcon-1024
 
 `test/Benchmarks.t.sol` mesure aussi Falcon-1024 sur les KAT NIST de

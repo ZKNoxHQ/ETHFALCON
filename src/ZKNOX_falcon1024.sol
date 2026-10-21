@@ -12,7 +12,7 @@ import "./ZKNOX_falcon1024_core.sol";
 
 contract ZKNOX_falcon1024 {
     /// @dev our Keccak-f[1600] helper (test/f1600_zknox.hex), the one ZKNOX_falcon8 binds
-    bytes32 internal constant F1600_CODEHASH = 0x661c9f13236c0174873874530946d802d0ac54373091f0bdea36ab2e3f409155;
+    bytes32 internal constant F1600_CODEHASH = 0xcb38a39af7cf22dae7ae591c848afbb1f6aa0bf2e80e2d49fc889cdadfcf5e89;
 
     function F1600_CODEHASH_PUBLIC() external pure returns (bytes32) {
         return F1600_CODEHASH;
@@ -29,10 +29,10 @@ contract ZKNOX_falcon1024 {
     }
 
     function verify(
-        bytes memory h, // the signed message (hash-to-point input after the salt)
-        bytes memory salt, // 40-byte signature salt
-        uint256[] memory s2, // compacted s2 mod q, 64 words of sixteen 16-bit coefficients
-        uint256[] memory ntth // public key in NTT domain, compacted, 64 words
+        bytes calldata h, // the signed message (hash-to-point input after the salt)
+        bytes calldata salt, // 40-byte signature salt
+        uint256[] calldata s2, // compacted s2 mod q, 64 words of sixteen 16-bit coefficients
+        uint256[] calldata ntth // public key in the subring form of the seven aligned NTT layers (falconProduct1024), 64 words
     )
         external
         view
@@ -45,6 +45,14 @@ contract ZKNOX_falcon1024 {
         if (s2.length != falcon1024_S256) revert("invalid s2 length");
         if (ntth.length != falcon1024_S256) revert("invalid ntth length");
 
-        result = falcon1024_core(salt, h, f1600Helper, s2, ntth);
+        // the arrays are copied to memory by one calldatacopy each (the ABI decoder of a
+        // memory parameter copies them word by word)
+        uint256[] memory s2m = new uint256[](64);
+        uint256[] memory ntthm = new uint256[](64);
+        assembly ("memory-safe") {
+            calldatacopy(add(s2m, 32), s2.offset, 2048)
+            calldatacopy(add(ntthm, 32), ntth.offset, 2048)
+        }
+        result = falcon1024_core(salt, h, f1600Helper, s2m, ntthm);
     }
 }

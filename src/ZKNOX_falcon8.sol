@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 // FILE: ZKNOX_falcon8.sol
 // ZKNOX_falcon_fused on the eight-lane Montgomery chain with the norm folded
-// into hash-to-point. Same external interface, same helper binding rules,
-// same accept/reject decision (asserted against ZKNOX_falcon / falcon_core).
+// into hash-to-point. Same external interface and helper binding rules, same
+// accept/reject decision (asserted against ZKNOX_falcon / falcon_core), but the
+// public key is taken in the subring form of the six aligned NTT layers
+// (falconProduct8: the residues of h mod X^8 - zeta_w, word u = residues 2u and
+// 2u + 1 interleaved), not in the full NTT domain; its fields must be below q.
 pragma solidity ^0.8.25;
 
 import "./ZKNOX_common.sol";
@@ -14,11 +17,11 @@ contract ZKNOX_falcon8 {
     ///         21,622 bytes, fireblocks-labs/evm-ml-dsa-verifier @ cca262b).
     /// @dev    See ZKNOX_falcon_turbo: the binding is by code hash, not address,
     ///         so that what SHAKE256 means here is fixed by this source.
-    /// @dev our Keccak-f[1600] helper (test/f1600_zknox.hex, 23,846 bytes, generated
+    /// @dev our Keccak-f[1600] helper (test/f1600_zknox.hex, 21,531 bytes, generated
     ///      by pythonref/gen_keccak_helper.py): 801 bytes = 25 replicated lanes (+ one
     ///      ignored byte) in, 25 replicated lanes out; 800 bytes = 25 clean lanes in
     ///      and out; any other length = SHAKE256 of the calldata, 136 bytes out
-    bytes32 internal constant F1600_CODEHASH = 0x661c9f13236c0174873874530946d802d0ac54373091f0bdea36ab2e3f409155;
+    bytes32 internal constant F1600_CODEHASH = 0xcb38a39af7cf22dae7ae591c848afbb1f6aa0bf2e80e2d49fc889cdadfcf5e89;
 
     function F1600_CODEHASH_PUBLIC() external pure returns (bytes32) {
         return F1600_CODEHASH;
@@ -35,10 +38,10 @@ contract ZKNOX_falcon8 {
     }
 
     function verify(
-        bytes memory h, // a 32 bytes hash
-        bytes memory salt, // compacted signature salt part
-        uint256[] memory s2, // compacted signature s2 part
-        uint256[] memory ntth // public key, compacted, 16 coefficients of 16 bits per word
+        bytes calldata h, // a 32 bytes hash
+        bytes calldata salt, // compacted signature salt part
+        uint256[] calldata s2, // compacted signature s2 part
+        uint256[] calldata ntth // public key in the subring form of the six aligned NTT layers (falconProduct8), 32 words
     )
         external
         view
@@ -51,7 +54,15 @@ contract ZKNOX_falcon8 {
         if (s2.length != falcon_S256) revert("invalid s2 length");
         if (ntth.length != falcon_S256) revert("invalid ntth length");
 
-        result = falcon_core8(salt, h, f1600Helper, s2, ntth);
+        // the arrays are copied to memory by one calldatacopy each (the ABI decoder of a
+        // memory parameter copies them word by word)
+        uint256[] memory s2m = new uint256[](32);
+        uint256[] memory ntthm = new uint256[](32);
+        assembly ("memory-safe") {
+            calldatacopy(add(s2m, 32), s2.offset, 1024)
+            calldatacopy(add(ntthm, 32), ntth.offset, 1024)
+        }
+        result = falcon_core8(salt, h, f1600Helper, s2m, ntthm);
         return result;
     }
 }

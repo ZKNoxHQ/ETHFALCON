@@ -1,30 +1,29 @@
 #!/usr/bin/env python3
-# model_ntt8.py -- Python model of the eight-lane Montgomery schedule emitted by
-# gen_ntt8.py (Falcon-512, q = 12289), checked against a scalar model of
-# ZKNOX_NTT_falcon_packed.sol's transforms (same psirev tables).
+# model_ntt8.py -- replays, lane by lane on concrete values, the Falcon-512 product
+# schedule of pythonref/sched512.py that gen_ntt8.py emits (falconProduct8), with the
+# replay of pythonref/replay.py, and checks
+#   - every lane against the per-coefficient bound of the analysis after every step,
+#   - every REDC for lane locality, every Barrett for its input range,
+#   - the kernel word as emitted (512-bit product split by mul / mulmod, lanes apart),
+#   - the result against the scalar transforms of ZKNOX_NTT_falcon_packed.sol (same
+#     psirev tables, asserted) and the subring algebra (six aligned layers, zeta_w, 64^-1).
 #
 #   python3 pythonref/model_ntt8.py
 #
-# Layout: 64 words of eight 32-bit lanes, coefficient 8w + j in lane j of word w.
-# Twiddle products of the word-aligned layers are reduced with a lane-local
-# Montgomery step, R = 2^16, QINV = -q^-1 mod 2^16 = 12287:
-#   m = ((x mod 2^16) * 12287) mod 2^16,   r = (x + m*q) >> 16,   r = x / R (mod q)
-# twiddles of those layers stored as w * R mod q. Lane-locality: x + m*q < 2^32.
-# Forward biases 2q,2q,2q,3q,3q,4q (lanes < 3q,5q,7q,10q,13q,17q), then a
-# Barrett step with M = 21 = floor(2^18/q) brings lanes below 2q for the in-word
-# kernel (scalar). Inverse aligned layers keep lanes below 4q: sums conditionally
-# reduced by 4q, differences with a 4q bias; the last layer folds 1/512
-# (multiplier 128 = R/512 on sums, inv[1]*128 mod q on differences), output < 2q.
+# Layout of the emitted chain: 64 words of eight 32-bit lanes, coefficient 8w + j in lane
+# j of word w; the key word u holds the residues 2u and 2u + 1 of the key's subring form
+# interleaved (replay.pack_key); the result is compact (16-bit fields 2q - x, x < 2q).
 import os
 import random
 import re
+import sys
 
-q = 12289
-R = 1 << 16
-QINV = (-pow(q, -1, R)) % R
-assert QINV == 12287
-NINV = pow(512, -1, q)
-assert NINV == 12265
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sched512  # noqa: E402
+from replay import kernel_word, pack_key, ref_fw, ref_fw_aligned, ref_inv, ref_inv_aligned, ref_submul, run, subring_key, unpack_key  # noqa: E402
+
+S = sched512.S
+q, N, R = S.q, S.N, S.R
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = open(os.path.join(HERE, "..", "src", "ZKNOX_NTT_falcon_packed.sol")).read()
@@ -38,238 +37,51 @@ def _parse(a):
     return [(w[i >> 4] >> (16 * (i & 15))) & 0xFFFF for i in range(512)]
 
 
-fw, inv = _parse(ARRAYS[0]), _parse(ARRAYS[1])
-D1 = (inv[1] * 128) % q  # difference multiplier of the folded last layer
-# the pointwise REDC leaves a factor R^-1 on everything: the last layer multiplies by R more
-C128R = (128 * R) % q
-D1R = (D1 * R) % q
+assert _parse(ARRAYS[0]) == S.FW and _parse(ARRAYS[1]) == S.INV, "psirev tables of the packed transforms differ from sched512"
 
 
-def mont(x):
-    return (x * R) % q
+def main():
+    rng = random.Random(7)
+    assert S.ZETA == [S.FW[32 + w // 2] if w % 2 == 0 else (q - S.FW[32 + w // 2]) % q for w in range(64)]
+    assert unpack_key(S, pack_key(S, list(range(512)))) == list(range(512))
+    # the subring form against the full transform
+    for _ in range(4):
+        a = [rng.randrange(q) for _ in range(N)]
+        h = [rng.randrange(q) for _ in range(N)]
+        A, B = ref_fw_aligned(S, a), ref_fw_aligned(S, h)
+        c = sum((ref_submul(A[8 * w : 8 * w + 8], B[8 * w : 8 * w + 8], S.ZETA[w]) for w in range(64)), [])
+        assert ref_inv_aligned(S, c) == ref_inv(S, [(x * y) % q for x, y in zip(ref_fw(S, a), ref_fw(S, h))])
+    print("4 random pairs: subring products (six layers, zeta_w, 64^-1) == INTT(NTT(a) o NTT(h))")
 
-
-def redc(x):
-    assert 0 <= x < 1 << 32
-    m = ((x & 0xFFFF) * QINV) & 0xFFFF
-    s = x + m * q
-    assert s < 1 << 32, "REDC not lane-local"
-    assert s % R == 0
-    r = s >> 16
-    assert (r * R) % q == x % q
-    return r
-
-
-def barrett21(x):
-    assert 0 <= x < 1 << 23
-    qh = (x * 21) >> 18
-    assert qh < 32
-    r = x - qh * q
-    assert 0 <= r < 2 * q
-    return r
-
-
-# ---------- scalar reference (the loops of ZKNOX_NTT_falcon.sol) ----------
-def ref_fw(a):
-    a = a[:]
-    t, m = 512, 1
-    while m < 512:
-        t >>= 1
-        for i in range(m):
-            S = fw[m + i]
-            for j in range(2 * i * t, 2 * i * t + t):
-                U, V = a[j], (a[j + t] * S) % q
-                a[j], a[j + t] = (U + V) % q, (U - V) % q
-        m <<= 1
-    return a
-
-
-def ref_inv(a):
-    a = a[:]
-    t, m = 1, 512
-    while m > 1:
-        h = m >> 1
-        for i in range(h):
-            S = inv[h + i]
-            for j in range(2 * i * t, 2 * i * t + t):
-                U, V = a[j], a[j + t]
-                a[j], a[j + t] = (U + V) % q, ((U - V) * S) % q
-        t <<= 1
-        m >>= 1
-    return [(x * NINV) % q for x in a]
-
-
-# ---------- packed helpers ----------
-def pack(a):
-    return [[a[8 * w + j] for j in range(8)] for w in range(64)]
-
-
-def bf_ct(U, V, Sm, K):
-    s, d = [], []
-    for j in range(8):
-        r = redc(V[j] * Sm)
-        assert r <= K * q, f"reduced product {r} above the {K}q bias"
-        s.append(U[j] + r)
-        d.append(U[j] + K * q - r)
-        assert s[-1] < 1 << 32 and d[-1] < 1 << 32
-    return s, d
-
-
-def cond4q(s):
-    return [x - 4 * q if x >= 4 * q else x for x in s]
-
-
-def bf_gs(U, V, Sm, K, reduce_sum):
-    s, d = [], []
-    for j in range(8):
-        t = U[j] + V[j]
-        assert t < 8 * q + 1
-        s.append(t)
-        x = (U[j] + K * q - V[j]) * Sm
-        assert U[j] + K * q - V[j] >= 0
-        d.append(redc(x))
-        assert d[-1] < 4 * q
-    if reduce_sum:
-        s = cond4q(s)
-    return s, d
-
-
-MAX = {"fwA": 0, "fwB": 0, "inv": 0}
-
-
-def fused(a, key):
-    """forward on a (canonical), pointwise by key (canonical), inverse; returns lanes < 2q"""
-    A = pack(a)
-    # pass A: t = 256, 128, 64 (word distance 32, 16, 8), biases 2q, 2q, 2q
-    for i in range(8):
-        idx = [i + 8 * k for k in range(8)]
-        w = [A[x] for x in idx]
-        for k in range(4):
-            w[k], w[k + 4] = bf_ct(w[k], w[k + 4], mont(fw[1]), 2)
-        for k in (0, 1):
-            w[k], w[k + 2] = bf_ct(w[k], w[k + 2], mont(fw[2]), 2)
-        for k in (4, 5):
-            w[k], w[k + 2] = bf_ct(w[k], w[k + 2], mont(fw[3]), 2)
-        for k in range(4):
-            w[2 * k], w[2 * k + 1] = bf_ct(w[2 * k], w[2 * k + 1], mont(fw[4 + k]), 2)
-        for k in range(8):
-            A[idx[k]] = w[k]
-            MAX["fwA"] = max(MAX["fwA"], max(w[k]))
-    # pass B: t = 32, 16, 8 (word distance 4, 2, 1), biases 3q, 3q, 4q
-    for b in range(8):
-        idx = [8 * b + k for k in range(8)]
-        w = [A[x] for x in idx]
-        for k in range(4):
-            w[k], w[k + 4] = bf_ct(w[k], w[k + 4], mont(fw[8 + b]), 3)
-        for k in (0, 1):
-            w[k], w[k + 2] = bf_ct(w[k], w[k + 2], mont(fw[16 + 2 * b]), 3)
-        for k in (4, 5):
-            w[k], w[k + 2] = bf_ct(w[k], w[k + 2], mont(fw[17 + 2 * b]), 3)
-        for k in range(4):
-            w[2 * k], w[2 * k + 1] = bf_ct(w[2 * k], w[2 * k + 1], mont(fw[32 + 4 * b + k]), 4)
-        for k in range(8):
-            A[idx[k]] = w[k]
-            MAX["fwB"] = max(MAX["fwB"], max(w[k]))
-    assert MAX["fwB"] < 17 * q
-    # in-word kernel, SWAR on the packed word (no lane variables): Barrett to < 2q,
-    # forward t = 4 (bias 2q), t = 2 (2q), t = 1 (3q), Barrett to < 2q, pointwise
-    # by the plain key through REDC (result carries R^-1, compensated in the last
-    # layer), inverse t = 1 (bias 3q), t = 2 (6q), Barrett to < 2q, t = 4 (2q)
-    for w in range(64):
-        l = A[w][:]
-        S = mont(fw[64 + w])
-        for i in range(4):
-            v = redc(l[i + 4] * S)
-            assert v < 5 * q
-            l[i], l[i + 4] = l[i] + v, l[i] + 5 * q - v
-        assert max(l) < 22 * q
-        for base, S in ((0, mont(fw[128 + 2 * w])), (4, mont(fw[129 + 2 * w]))):
-            for i in (base, base + 1):
-                v = redc(l[i + 2] * S)
-                assert v < 6 * q
-                l[i], l[i + 2] = l[i] + v, l[i] + 6 * q - v
-        assert max(l) < 28 * q
-        l = [barrett21(x) for x in l]
-        for k in range(4):
-            S = mont(fw[256 + 4 * w + k])
-            v = redc(l[2 * k + 1] * S)
-            assert v < 2 * q
-            l[2 * k], l[2 * k + 1] = l[2 * k] + v, l[2 * k] + 2 * q - v
-        assert max(l) < 4 * q
-        # pointwise straight from lanes < 4q: lane * field (field < 2^16, not
-        # range-checked) < 4q * 65535 < 2^32 - 2^16 q, one REDC: value * R^-1
-        l = [redc(l[j] * key[8 * w + j]) for j in range(8)]
-        assert max(l) < 5 * q
-        # inverse t = 1 (bias 5q)
-        for k in range(4):
-            S = mont(inv[256 + 4 * w + k])
-            a0, b0 = l[2 * k], l[2 * k + 1]
-            l[2 * k], l[2 * k + 1] = a0 + b0, redc((a0 + 5 * q - b0) * S)
-        assert max(l) < 10 * q
-        for base, S in ((0, mont(inv[128 + 2 * w])), (4, mont(inv[129 + 2 * w]))):
-            for i in (base, base + 1):
-                a0, b0 = l[i], l[i + 2]
-                l[i], l[i + 2] = a0 + b0, redc((a0 + 10 * q - b0) * S)
-        assert max(l) < 20 * q
-        l = [barrett21(x) for x in l]
-        S = mont(inv[64 + w])
-        for i in range(4):
-            a0, b0 = l[i], l[i + 4]
-            l[i], l[i + 4] = a0 + b0, redc((a0 + 2 * q - b0) * S)
-        assert max(l) < 4 * q
-        A[w] = l
-    # pass B': t = 8, 16, 32 (word distance 1, 2, 4); biases q, 2q, 4q; sums reduced at t = 32
-    for b in range(8):
-        idx = [8 * b + k for k in range(8)]
-        w = [A[x] for x in idx]
-        for k in range(4):
-            w[2 * k], w[2 * k + 1] = bf_gs(w[2 * k], w[2 * k + 1], mont(inv[32 + 4 * b + k]), 4, True)
-        for k in (0, 1):
-            w[k], w[k + 2] = bf_gs(w[k], w[k + 2], mont(inv[16 + 2 * b]), 4, True)
-        for k in (4, 5):
-            w[k], w[k + 2] = bf_gs(w[k], w[k + 2], mont(inv[17 + 2 * b]), 4, True)
-        for k in range(4):
-            w[k], w[k + 4] = bf_gs(w[k], w[k + 4], mont(inv[8 + b]), 4, True)
-        for k in range(8):
-            A[idx[k]] = w[k]
-            assert max(w[k]) < 4 * q
-    # pass A': t = 64, 128 (biases 4q, sums reduced), then t = 256 folded with 1/512
-    out = [0] * 512
-    for i in range(8):
-        idx = [i + 8 * k for k in range(8)]
-        w = [A[x] for x in idx]
-        for k in range(4):
-            w[2 * k], w[2 * k + 1] = bf_gs(w[2 * k], w[2 * k + 1], mont(inv[4 + k]), 4, True)
-        for k in (0, 1):
-            w[k], w[k + 2] = bf_gs(w[k], w[k + 2], mont(inv[2]), 4, True)
-        for k in (4, 5):
-            w[k], w[k + 2] = bf_gs(w[k], w[k + 2], mont(inv[3]), 4, True)
-        for k in range(4):
-            U, V = w[k], w[k + 4]
-            s, d = [], []
-            for j in range(8):
-                x = (U[j] + V[j]) * C128R
-                s.append(redc(x))
-                t = U[j] + 4 * q - V[j]
-                assert t >= 0
-                x = t * D1R
-                d.append(redc(x))
-                MAX["inv"] = max(MAX["inv"], s[-1], d[-1])
-            w[k], w[k + 4] = s, d
-        for k in range(8):
-            for j in range(8):
-                out[8 * idx[k] + j] = w[k][j]
-    assert all(x < 3 * q for x in out), "output lanes not below 3q"
-    return out
+    # the emitted schedule, lane by lane with the bounds of the analysis
+    steps = S.spec_product(S.PROD_PRE, S.PROD_RED)
+    biases, log, _ = S.analyze(steps)
+    print("schedule:", " | ".join(f"{label} <= {m / q:.2f}q" for label, m in log))
+    maxima = []
+    for trial in range(40):
+        a = [q - 1] * N if trial == 0 else [rng.randrange(q) for _ in range(N)]
+        # keys are range-checked by the verifier (fields < q): random polynomials, and the
+        # extreme subring forms
+        h = [q - 1] * N if trial in (0, 1) else ([0] * N if trial == 2 else [rng.randrange(q) for _ in range(N)])
+        key = [q - 1] * N if trial == 3 else subring_key(S, h)
+        if trial == 3:
+            ref_key_full = ref_fw(S, ref_inv_aligned(S, key))  # the polynomial whose subring form is all q - 1
+            ref = ref_inv(S, [(x * y) % q for x, y in zip(ref_fw(S, a), ref_key_full)])
+        else:
+            ref = ref_inv(S, [(x * y) % q for x, y in zip(ref_fw(S, a), ref_fw(S, h))])
+        lanes = run(S, steps, biases, a, key)
+        assert all(x < 2 * q and x % q == r for x, r in zip(lanes, ref)), f"mismatch, trial {trial}"
+        maxima.append(max(lanes))
+    print(f"40 products (random, saturated, zero): replay == INTT(NTT(a) o NTT(h)) mod q, lanes < 2q (stored as 2q - x), max output = {max(maxima) / q:.3f} q")
+    # the kernel word as emitted, with the lanes of mul / mulmod kept apart
+    for _ in range(200):
+        A = [rng.randrange(2 * q) for _ in range(8)]
+        B = [rng.randrange(q) for _ in range(8)]
+        w = rng.randrange(64)
+        out = kernel_word(A, B, S.ZETAM[w])
+        assert [(x * R) % q for x in out] == ref_submul(A, B, S.ZETA[w])
+    print("200 kernel words: mul / mulmod split == schoolbook product in Z_q[X] / (X^8 - zeta_w), times R^-1")
 
 
 if __name__ == "__main__":
-    rng = random.Random(7)
-    for trial in range(40):
-        a = [q - 1] * 512 if trial == 0 else [rng.randrange(q) for _ in range(512)]
-        # keys are not range-checked by the verifier: 16-bit fields, including >= q
-        key = [q - 1] * 512 if trial in (0, 1) else ([65535] * 512 if trial == 2 else [rng.randrange(65536 if trial < 6 else q) for _ in range(512)])
-        ref = ref_inv([(x * y) % q for x, y in zip(ref_fw(a), key)])
-        got = fused(a, key)
-        assert [x % q for x in got] == ref, f"mismatch, trial {trial}"
-    print("all trials OK; max lane after pass A =", round(MAX["fwA"] / q, 2), "q, after pass B =", round(MAX["fwB"] / q, 2), "q, max output =", round(MAX["inv"] / q, 2), "q; D1 =", D1, "C128R =", C128R, "D1R =", D1R)
+    main()

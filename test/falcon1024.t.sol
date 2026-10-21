@@ -5,7 +5,7 @@ import {Test, console} from "forge-std/Test.sol";
 import "../src/ZKNOX_falcon1024.sol";
 import "../src/ZKNOX_falcon1024_core.sol";
 import "../src/ZKNOX_NTT_falcon1024.sol";
-import {_absorbResident, _f1600Resident} from "../src/ZKNOX_falcon_core8.sol";
+import {_absorbResident, _f1600Resident, hashToPointNormS1c} from "../src/ZKNOX_falcon_core8.sol";
 
 /// @notice the previous sampler (four candidates per state lane, first Falcon-1024
 ///         delivery), reference of the differential tests below; hashToPointNIST(salt, msgHash) for n = 1024 consumed on the fly: returns
@@ -22,7 +22,7 @@ function hashToPointNormS1_1024_lane4(bytes memory salt, bytes memory msgHash, a
     assembly ("memory-safe") {
         st := buf
     }
-    _absorbResident(st, abi.encodePacked(salt, msgHash), helper);
+    _absorbResident(st, salt, msgHash, helper);
     uint256 i;
     uint256 s1p;
     assembly ("memory-safe") {
@@ -156,8 +156,8 @@ function hashToPointNormS1_1024_lane4(bytes memory salt, bytes memory msgHash, a
 
 /// Falcon-1024 verifier: the fused product against the standalone transforms
 /// (themselves checked against noble, test/ntt1024.t.sol), the exact squared norm
-/// against pythonref/gen_falcon1024_vectors.py, the 100 NIST round-3 KAT vectors
-/// (also re-verified by noble in jsref/check_falcon1024_kat.mjs), tampering,
+/// against pythonref/gen_falcon_vectors.py, the 100 NIST round-3 KAT vectors
+/// (also re-verified by noble in jsref/check_falcon_kat.mjs), tampering,
 /// range and length checks, helper binding.
 contract Falcon1024Test is Test {
     uint256 constant Q = 12289;
@@ -214,21 +214,44 @@ contract Falcon1024Test is Test {
 
     // ---- product ---------------------------------------------------------------
 
+    /// the full NTT-domain key from its subring form (key word u = the residues 2u and
+    /// 2u + 1 interleaved, field 2j + s = coefficient j of residue 2u + s): the residues
+    /// spread to eight lanes per word, then the three in-word layers
+    function _completeKey(uint256[] memory h) internal pure returns (uint256[] memory out) {
+        bytes memory tw = _F10_TW;
+        uint256 tb;
+        assembly ("memory-safe") {
+            tb := add(tw, 32)
+        }
+        uint256[] memory A = new uint256[](128);
+        for (uint256 w = 0; w < 128; w++) {
+            for (uint256 j = 0; j < 8; j++) {
+                uint256 f = (h[w >> 1] >> (16 * (2 * j + (w & 1)))) & 0xffff;
+                require(f < Q, "key field >= q");
+                A[w] |= f << (32 * j);
+            }
+        }
+        out = new uint256[](64);
+        _f10FwW(A, out, tb);
+    }
+
     function _checkProduct(uint256[] memory s2, uint256[] memory h) internal pure {
         uint256[] memory n = falconNTT1024(s2);
+        uint256[] memory hf = _completeKey(h);
         uint256[] memory hq = new uint256[](64);
         for (uint256 i = 0; i < 1024; i++) {
             uint256 a = (n[i >> 4] >> (16 * (i & 15))) & 0xffff;
-            uint256 b = ((h[i >> 4] >> (16 * (i & 15))) & 0xffff) % Q;
+            uint256 b = (hf[i >> 4] >> (16 * (i & 15))) & 0xffff;
             hq[i >> 4] |= mulmod(a, b, Q) << (16 * (i & 15));
         }
         uint256[] memory expected = falconINTT1024(hq);
-        uint256[] memory got = falconProduct1024(s2, h);
-        require(got.length == 128, "length");
+        (uint256[] memory got, uint256 bad) = falconProduct1024(s2, h);
+        require(bad == 0, "key flagged");
+        require(got.length == 64, "length");
         for (uint256 i = 0; i < 1024; i++) {
-            uint256 x = 3 * Q + 6144 - ((got[i >> 3] >> (32 * (i & 7))) & 0xffffffff);
-            require(x < 3 * Q, "lane not below 3q");
-            require(x % Q == (expected[i >> 4] >> (16 * (i & 15))) & 0xffff, "product differs");
+            uint256 c = (got[i >> 4] >> (16 * (i & 15))) & 0xffff;
+            require(c >= 1 && c <= 2 * Q, "field not in (0, 2q]");
+            require((2 * Q - c) % Q == (expected[i >> 4] >> (16 * (i & 15))) & 0xffff, "product differs");
         }
     }
 
@@ -237,19 +260,33 @@ contract Falcon1024Test is Test {
             _checkProduct(_random(s, 0), _random(1000 + s, 0));
         }
         uint256[] memory sat = new uint256[](64);
-        uint256[] memory ff = new uint256[](64);
         for (uint256 i = 0; i < 64; i++) {
             sat[i] = 0x3000300030003000300030003000300030003000300030003000300030003000;
-            ff[i] = type(uint256).max >> 128 << 128 | type(uint128).max;
         }
         _checkProduct(sat, sat);
-        _checkProduct(sat, ff); // key fields 0xffff, above q
-        _checkProduct(_random(9, 0), _random(10, 0xffff));
+        _checkProduct(sat, new uint256[](64));
         _checkProduct(new uint256[](64), _random(11, 0));
     }
 
     function testFuzz_product1024(uint256 seed) public pure {
-        _checkProduct(_random(seed, 0), _random(uint256(keccak256(abi.encode(seed))), 0xffff));
+        _checkProduct(_random(seed, 0), _random(uint256(keccak256(abi.encode(seed))), 0));
+    }
+
+    /// a key field >= q is rejected (the subring kernel needs the key canonical)
+    function test_verify1024_key_out_of_range() public view {
+        Vec memory v = _vec("kat", 3);
+        assertTrue(falcon1024.verify(v.msg, v.salt, v.s2, v.ntth));
+        for (uint256 k = 0; k < 3; k++) {
+            uint256[] memory bad = new uint256[](64);
+            for (uint256 i = 0; i < 64; i++) {
+                bad[i] = v.ntth[i];
+            }
+            uint256 i0 = [uint256(0), 17, 63][k];
+            uint256 f = [uint256(5), 0, 15][k];
+            bad[i0] = (bad[i0] & ~(uint256(0xffff) << (16 * f))) | ([uint256(Q), Q + 1, 0xffff][k] << (16 * f));
+            assertFalse(falcon1024.verify(v.msg, v.salt, v.s2, bad), "key field >= q accepted");
+            assertEq(falcon1024_norm(v.salt, v.msg, helper, v.s2, bad), type(uint256).max);
+        }
     }
 
     // ---- norm ------------------------------------------------------------------
@@ -261,25 +298,26 @@ contract Falcon1024Test is Test {
         }
     }
 
-    /// complement lanes 3q + 6144 - x for arbitrary x < 3q (the sampler's whole input domain)
-    function _s1Lanes(uint256 seed) internal pure returns (uint256[] memory s1) {
+    /// the same s1 (x < 2q, the product's output domain) in both forms: compact fields
+    /// 2q - x for the sampler, complement lanes 3q + 6144 - x for the reference
+    function _s1Both(uint256 seed) internal pure returns (uint256[] memory s1c, uint256[] memory s1) {
+        s1c = new uint256[](64);
         s1 = new uint256[](128);
-        for (uint256 w = 0; w < 128; w++) {
-            uint256 word;
-            for (uint256 j = 0; j < 8; j++) {
-                uint256 x = uint256(keccak256(abi.encodePacked(seed, w, j))) % (3 * Q);
-                if (seed % 5 == 1) x = 3 * Q - 1;
-                if (seed % 5 == 2) x = 0;
-                word |= (3 * Q + 6144 - x) << (32 * j);
-            }
-            s1[w] = word;
+        for (uint256 i = 0; i < 1024; i++) {
+            uint256 x = uint256(keccak256(abi.encodePacked(seed, i))) % (2 * Q);
+            if (seed % 5 == 1) x = 2 * Q - 1;
+            if (seed % 5 == 2) x = 0;
+            if (seed % 5 == 3) x = (i & 1) == 0 ? 6144 : 6145;
+            if (seed % 5 == 4) x = (i & 1) == 0 ? Q : Q + 6145;
+            s1c[i >> 4] |= (2 * Q - x) << (16 * (i & 15));
+            s1[i >> 3] |= (3 * Q + 6144 - x) << (32 * (i & 7));
         }
     }
 
     function testFuzz_sampler1024_matches_lane4(uint256 seed, bytes memory m) public view {
         bytes memory salt = abi.encodePacked(keccak256(abi.encode(seed)), bytes8(uint64(seed)));
-        uint256[] memory s1 = _s1Lanes(seed);
-        assertEq(hashToPointNormS1_1024(salt, m, helper, s1), hashToPointNormS1_1024_lane4(salt, m, helper, s1));
+        (uint256[] memory s1c, uint256[] memory s1) = _s1Both(seed);
+        assertEq(hashToPointNormS1c(salt, m, helper, s1c, 1024), hashToPointNormS1_1024_lane4(salt, m, helper, s1));
     }
 
     function test_sampler1024_matches_lane4_lengths() public view {
@@ -290,8 +328,10 @@ contract Falcon1024Test is Test {
             }
             for (uint256 s = 0; s < 5; s++) {
                 bytes memory salt = abi.encodePacked(keccak256(abi.encode(s, len)), bytes8(0));
-                uint256[] memory s1 = _s1Lanes(s * 1000 + len);
-                assertEq(hashToPointNormS1_1024(salt, m, helper, s1), hashToPointNormS1_1024_lane4(salt, m, helper, s1));
+                (uint256[] memory s1c, uint256[] memory s1) = _s1Both(s * 1000 + len);
+                assertEq(
+                    hashToPointNormS1c(salt, m, helper, s1c, 1024), hashToPointNormS1_1024_lane4(salt, m, helper, s1)
+                );
             }
         }
     }
@@ -362,8 +402,8 @@ contract Falcon1024Test is Test {
         assertEq(helper.codehash, falcon1024.F1600_CODEHASH_PUBLIC());
     }
 
-    function product(uint256[] memory s2, uint256[] memory h) external pure returns (uint256[] memory) {
-        return falconProduct1024(s2, h);
+    function product(uint256[] memory s2, uint256[] memory h) external pure returns (uint256[] memory out) {
+        (out,) = falconProduct1024(s2, h);
     }
 
     function s2norm(uint256[] memory s2) external pure returns (uint256 o, uint256 n) {
@@ -388,7 +428,7 @@ contract Falcon1024Test is Test {
         Vec memory v0 = _vec("kat", 0);
         uint256 g0 = gasleft();
         this.product(v0.s2, v0.ntth);
-        console.log("falconProduct1024 (fw + pointwise + inv), external call:", g0 - gasleft());
+        console.log("falconProduct1024 (fw + subring kernel + inv), external call:", g0 - gasleft());
         g0 = gasleft();
         this.s2norm(v0.s2);
         console.log("_s2NormCompact1024, external call:", g0 - gasleft());
