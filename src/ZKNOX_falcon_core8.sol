@@ -5,20 +5,13 @@
 // FILE: ZKNOX_falcon_core8.sol
 // falcon_core on the eight-lane Montgomery chain (ZKNOX_NTT_falcon8.sol) with
 // the ||h - s1||^2 half of the norm folded into hash-to-point: the product
-// s1 = INTT(NTT(s2) o h) is computed first, its lanes stored as
-// c_i = 3q + 6144 - s1_i, then the sampler accumulates ((t + c_i) mod q -
-// 6144)^2 for each accepted candidate t and never stores h. For a canonical difference v = (h - s1) mod q this is v^2
-// when v <= 6144 and (q - v)^2 otherwise, i.e. the centred square of
-// falcon_normalize. s1 lanes are < 3q and t < 5q, so the mod argument is
-// positive; the square of a value in [-6144, 6144] taken in two's complement
-// is exact. Candidates are tested four at a time: for a 16-bit t,
-// ((t & 0x7fff) + 0x0ffb) & t & 0x8000 is nonzero iff t >= 5q = 61445, and
-// the same masks work on the four candidates of a state lane at once; when
-// all four pass (and, in the last blocks, four output slots remain) they are
-// consumed with one branch: the four candidates spread to 32-bit spacing are
-// added to the four complement lanes of s1 in one add, each sum then reduced,
-// centred and squared. A block whose starting count is <= 444 cannot overflow 512 within
-// its 68 candidates, so it runs without output-bound checks.
+// s1 = INTT(NTT(s2) o NTT(h)) is computed first (the key given in the subring
+// form of the six aligned NTT layers, see falconProduct8, its fields checked
+// below q on the way), in compact form as c_i = 2q - x_i (16-bit fields, x_i < 2q
+// congruent to s1_i), then hash-to-point accumulates the centred squares of
+// h_i - s1_i for the n accepted candidates and never stores h. The sampler
+// (hashToPointNormS1c, shared with Falcon-1024) takes candidates SIXTEEN at a
+// time, on 16-bit fields from end to end.
 // The helper is our own Keccak-f[1600] (pythonref/gen_keccak_helper.py, see
 // below); the SHAKE padding and lane conventions are those of the Fireblocks
 // glue (MIT) that the other verifiers still use.
@@ -27,7 +20,29 @@ pragma solidity ^0.8.25;
 import "./ZKNOX_falcon_utils.sol";
 import "./ZKNOX_shake_fast.sol";
 import {falconProduct8} from "./ZKNOX_NTT_falcon8.sol";
-import {_s2NormCompact} from "./ZKNOX_NTT_falcon_fused.sol";
+import {
+    _s2NormCompact,
+    _Q16,
+    _CEN16,
+    _H16,
+    _M64LO,
+    _M64HI,
+    _M32LO,
+    _M32HI,
+    _M16LO,
+    _M16HI
+} from "./ZKNOX_NTT_falcon_fused.sol";
+
+// sampler constants, sixteen 16-bit fields per word
+uint256 constant _S_H8 = 0xff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00;
+uint256 constant _S_L8 = 0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff;
+uint256 constant _S_7FFF = 0x7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff;
+uint256 constant _S_0FFB = 0x0ffb0ffb0ffb0ffb0ffb0ffb0ffb0ffb0ffb0ffb0ffb0ffb0ffb0ffb0ffb0ffb;
+uint256 constant _S_F = 0x000f000f000f000f000f000f000f000f000f000f000f000f000f000f000f000f;
+uint256 constant _S_1 = 0x0001000100010001000100010001000100010001000100010001000100010001;
+uint256 constant _S_14 = 0x000e000e000e000e000e000e000e000e000e000e000e000e000e000e000e000e;
+uint256 constant _S_CQ = 0x4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff;
+uint256 constant _S_K3Q = 0x6ffd6ffd6ffd6ffd6ffd6ffd6ffd6ffd6ffd6ffd6ffd6ffd6ffd6ffd6ffd6ffd;
 
 // ---- resident replicated SHAKE lanes ---------------------------------------
 // The helper's permutation works on words holding four copies of each 64-bit
@@ -54,7 +69,8 @@ function _f1600Resident(uint256 st, address helper) view {
 }
 
 /// @dev absorb one 136-byte rate block at `ptr` (bytes, little-endian lanes)
-///      into the replicated state at `st`
+///      into the replicated state at `st`: the bytes of each 32-byte word are
+///      reversed within their 64-bit groups once, which gives four lanes
 function _xorBlockResident(uint256 st, uint256 ptr) pure {
     assembly ("memory-safe") {
         function grev(w) -> v {
@@ -65,194 +81,174 @@ function _xorBlockResident(uint256 st, uint256 ptr) pure {
             a := and(v, 0xffffffff00000000ffffffff00000000ffffffff00000000ffffffff00000000)
             v := or(shr(32, a), shl(32, xor(v, a)))
         }
-        for { let i := 0 } lt(i, 17) { i := add(i, 1) } {
-            // lane i = bytes 8i .. 8i+7, little-endian: the reversed word's field
-            let v := shr(192, grev(mload(add(ptr, shl(3, i)))))
-            let p := add(st, shl(5, i))
-            mstore(p, xor(mload(p), mul(v, _REP4)))
+        for { let k := 0 } lt(k, 4) { k := add(k, 1) } {
+            // bytes 32k .. 32k + 31: lanes 4k .. 4k + 3, the first in the top 64 bits
+            let w := grev(mload(add(ptr, shl(5, k))))
+            let p := add(st, shl(7, k))
+            mstore(p, xor(mload(p), mul(shr(192, w), _REP4)))
+            mstore(add(p, 32), xor(mload(add(p, 32)), mul(and(shr(128, w), 0xffffffffffffffff), _REP4)))
+            mstore(add(p, 64), xor(mload(add(p, 64)), mul(and(shr(64, w), 0xffffffffffffffff), _REP4)))
+            mstore(add(p, 96), xor(mload(add(p, 96)), mul(and(w, 0xffffffffffffffff), _REP4)))
         }
+        // bytes 128 .. 135: lane 16
+        let p := add(st, 512)
+        mstore(p, xor(mload(p), mul(shr(192, grev(mload(add(ptr, 128)))), _REP4)))
     }
 }
 
-/// @dev SHAKE256 absorption of `input` (padding 0x1f / 0x80) into the zero
-///      replicated state at `st`
-function _absorbResident(uint256 st, bytes memory input, address helper) view {
+/// @dev SHAKE256 absorption of salt || message (padding 0x1f / 0x80) into the zero
+///      replicated state at `st`: the padded blocks are laid out once in a fresh
+///      buffer, then absorbed one by one
+function _absorbResident(uint256 st, bytes memory salt, bytes memory message, address helper) view {
+    uint256 len = salt.length + message.length;
+    uint256 nBlocks = len / 136 + 1;
+    bytes memory buf = new bytes(nBlocks * 136);
     uint256 ptr;
-    uint256 len = input.length;
     assembly ("memory-safe") {
-        ptr := add(input, 32)
+        ptr := add(buf, 32)
+        mcopy(ptr, add(salt, 32), mload(salt))
+        mcopy(add(ptr, mload(salt)), add(message, 32), mload(message))
+        mstore8(add(ptr, len), 0x1f)
+        let last := add(ptr, sub(mul(nBlocks, 136), 1))
+        mstore8(last, or(byte(0, mload(last)), 0x80))
     }
     unchecked {
-        uint256 nFull = len / 136;
-        for (uint256 i = 0; i < nFull; ++i) {
+        for (uint256 i = 0; i < nBlocks; ++i) {
             _xorBlockResident(st, ptr);
             _f1600Resident(st, helper);
             ptr += 136;
         }
-        uint256 rem = len - nFull * 136;
-        bytes memory last = new bytes(136);
-        assembly ("memory-safe") {
-            let dst := add(last, 32)
-            mcopy(dst, ptr, rem)
-            mstore8(add(dst, rem), 0x1f)
-            mstore(add(dst, 104), xor(mload(add(dst, 104)), 0x80))
-            ptr := dst
-        }
-        _xorBlockResident(st, ptr);
-        _f1600Resident(st, helper);
     }
 }
 
 error HelperCallFailed();
 
 /// @notice hashToPointNIST(salt, msgHash) consumed on the fly: returns
-///         sum over i of centred(h_i - s1_i)^2, with s1 packed on eight lanes
-///         as 3q + 6144 - s1_i (falconProduct8).
-function hashToPointNormS1(bytes memory salt, bytes memory msgHash, address helper, uint256[] memory s1)
+///         sum over i < n of centred(h_i - s1_i)^2, with s1 given in compact form as
+///         c_i = 2q - x_i, x_i < 2q congruent to s1_i (falconProduct8 for n = 512,
+///         falconProduct1024 for n = 1024), len = n, n/16 words.
+/// @dev Candidates are taken SIXTEEN at a time (four state lanes, one word of 16-bit
+///      fields), and everything stays on 16-bit fields: each rejected field is dropped by
+///      two masks derived from its test bit, the fields above it moving down; t is brought
+///      below 3q by one conditional -3q, c_i (at most 2q) is added, and the sum, below 5q, is
+///      reduced by the quotient estimate floor((floor(x / 4096) + 1) / 3) - [x >= 8192]
+///      (q = 3 * 2^12 + 1, so the estimate is the quotient or one less, never more) and one
+///      conditional -q, which gives (t - s1_i) mod q, folded to |centred| (r >= 6145 takes
+///      q - r); the unused fields (rejections, outputs past the nth) are masked and the
+///      sixteen squares are summed by two multiplications (even fields against the reversed
+///      odd fields and conversely: squares < 2^26, eight of them per 32-bit coefficient).
+///      The 17 lanes of a block are not a multiple of four: the lanes left after the groups
+///      of a block (one to three) are copied in front of the state, where the next block
+///      starts its first group.
+function hashToPointNormS1c(bytes memory salt, bytes memory msgHash, address helper, uint256[] memory s1c, uint256 len)
     view
     returns (uint256 norm)
 {
-    require(s1.length == 64, "s1 length");
-    // replicated state
-    uint256[25] memory buf;
+    require(s1c.length == len >> 4, "s1 length");
+    // the replicated state, with three words in front of it for the carried lanes
+    uint256[28] memory buf;
     uint256 st;
     assembly ("memory-safe") {
-        st := buf
+        st := add(buf, 96)
     }
-    _absorbResident(st, abi.encodePacked(salt, msgHash), helper);
+    _absorbResident(st, salt, msgHash, helper);
     uint256 i;
-    uint256 s1p;
+    uint256 cp;
+    uint256 carry; // lanes carried from the previous block, at st - 32 * carry
     assembly ("memory-safe") {
-        s1p := add(s1, 32)
+        cp := add(s1c, 32)
     }
     while (true) {
         assembly ("memory-safe") {
-            // A block holds at most 68 candidates: when it starts below 445 outputs
-            // it cannot reach 512, so the block runs without output-bound checks.
-            switch lt(i, 445)
-            case 1 {
-                for { let lp := st } lt(lp, add(st, 544)) { lp := add(lp, 32) } {
-                    let lane := mload(lp)
-                    lane := or(shr(8, and(lane, 0xff00ff00ff00ff00)), shl(8, and(lane, 0x00ff00ff00ff00ff)))
-                    switch and(and(add(and(lane, 0x7fff7fff7fff7fff), 0x0ffb0ffb0ffb0ffb), lane), 0x8000800080008000)
-                    case 0 {
-                        // all four below 5q: the four candidates spread to 32-bit spacing (two
-                        // mask/shift steps) are added to the four complement lanes of s1 in one
-                        // add, then each sum is reduced, centred and squared
-                        let ptr := add(s1p, shl(5, shr(3, i)))
-                        let sh := shl(5, and(i, 7))
-                        let x := shr(sh, mload(ptr))
-                        if gt(sh, 128) { x := or(x, shl(sub(256, sh), mload(add(ptr, 32)))) }
-                        let y := or(and(lane, 0xffffffff), shl(32, and(lane, 0xffffffff00000000)))
-                        x := add(
-                            x,
-                            or(
-                                and(y, 0x000000000000ffff000000000000ffff),
-                                shl(16, and(y, 0x00000000ffff000000000000ffff0000))
-                            )
-                        )
-                        let d := sub(mod(and(x, 0xffffffff), 12289), 6144)
-                        norm := add(norm, mul(d, d))
-                        d := sub(mod(and(shr(32, x), 0xffffffff), 12289), 6144)
-                        norm := add(norm, mul(d, d))
-                        d := sub(mod(and(shr(64, x), 0xffffffff), 12289), 6144)
-                        norm := add(norm, mul(d, d))
-                        d := sub(mod(and(shr(96, x), 0xffffffff), 12289), 6144)
-                        norm := add(norm, mul(d, d))
-                        i := add(i, 4)
-                    }
-                    default {
-                        for { let k := 0 } lt(k, 4) { k := add(k, 1) } {
-                            let v := and(shr(shl(4, k), lane), 0xffff)
-                            if lt(v, 61445) {
-                                let d :=
-                                    sub(
-                                        mod(
-                                            add(
-                                                v,
-                                                and(
-                                                    shr(shl(5, and(i, 7)), mload(add(s1p, shl(5, shr(3, i))))),
-                                                    0xffffffff
-                                                )
-                                            ),
-                                            12289
-                                        ),
-                                        6144
-                                    )
-                                norm := add(norm, mul(d, d))
-                                i := add(i, 1)
-                            }
-                        }
-                    }
-                }
-            }
-            default {
-                for { let lp := st } lt(lp, add(st, 544)) { lp := add(lp, 32) } {
-                    let lane := mload(lp)
-                    lane := or(shr(8, and(lane, 0xff00ff00ff00ff00)), shl(8, and(lane, 0x00ff00ff00ff00ff)))
-                    switch and(
-                        iszero(
-                            and(and(add(and(lane, 0x7fff7fff7fff7fff), 0x0ffb0ffb0ffb0ffb), lane), 0x8000800080008000)
+            // (17 + carry) lanes to read, by groups of four; m are left for the next block
+            let m := and(add(17, carry), 3)
+            let lend := sub(add(st, 544), shl(5, m))
+            for { let lp := sub(st, shl(5, carry)) } lt(lp, lend) { lp := add(lp, 128) } {
+                // four lanes, each taken from the copy already at its position (the words
+                // hold four copies of their lane), candidates big-endian in each 16-bit field
+                let L :=
+                    or(
+                        or(
+                            and(mload(lp), 0xffffffffffffffff),
+                            and(mload(add(lp, 32)), 0xffffffffffffffff0000000000000000)
                         ),
-                        lt(i, 509)
-                    )
-                    case 1 {
-                        let ptr := add(s1p, shl(5, shr(3, i)))
-                        let sh := shl(5, and(i, 7))
-                        let x := shr(sh, mload(ptr))
-                        if gt(sh, 128) { x := or(x, shl(sub(256, sh), mload(add(ptr, 32)))) }
-                        let y := or(and(lane, 0xffffffff), shl(32, and(lane, 0xffffffff00000000)))
-                        x := add(
-                            x,
-                            or(
-                                and(y, 0x000000000000ffff000000000000ffff),
-                                shl(16, and(y, 0x00000000ffff000000000000ffff0000))
-                            )
+                        or(
+                            and(mload(add(lp, 64)), 0xffffffffffffffff00000000000000000000000000000000),
+                            and(mload(add(lp, 96)), 0xffffffffffffffff000000000000000000000000000000000000000000000000)
                         )
-                        let d := sub(mod(and(x, 0xffffffff), 12289), 6144)
-                        norm := add(norm, mul(d, d))
-                        d := sub(mod(and(shr(32, x), 0xffffffff), 12289), 6144)
-                        norm := add(norm, mul(d, d))
-                        d := sub(mod(and(shr(64, x), 0xffffffff), 12289), 6144)
-                        norm := add(norm, mul(d, d))
-                        d := sub(mod(and(shr(96, x), 0xffffffff), 12289), 6144)
-                        norm := add(norm, mul(d, d))
-                        i := add(i, 4)
-                    }
-                    default {
-                        for { let k := 0 } lt(k, 4) { k := add(k, 1) } {
-                            let v := and(shr(shl(4, k), lane), 0xffff)
-                            if and(lt(v, 61445), lt(i, 512)) {
-                                let d :=
-                                    sub(
-                                        mod(
-                                            add(
-                                                v,
-                                                and(
-                                                    shr(shl(5, and(i, 7)), mload(add(s1p, shl(5, shr(3, i))))),
-                                                    0xffffffff
-                                                )
-                                            ),
-                                            12289
-                                        ),
-                                        6144
-                                    )
-                                norm := add(norm, mul(d, d))
-                                i := add(i, 1)
-                            }
-                        }
-                    }
-                    if eq(i, 512) { lp := add(st, 512) }
+                    )
+                L := or(shr(8, and(L, _S_H8)), shl(8, and(L, _S_L8)))
+                // bit 15 of a field set iff the candidate is >= 5q = 61445
+                let b := and(and(add(and(L, _S_7FFF), _S_0FFB), L), _H16)
+                // rejected fields are dropped one at a time, lowest first: the fields above
+                // move down (two masks derived from the test bit), so do the remaining test bits
+                let cnt := 16
+                for {} b {} {
+                    let f := and(b, sub(0, b))
+                    L := or(and(L, sub(shr(15, f), 1)), shr(16, and(L, not(sub(shl(1, f), 1)))))
+                    b := shr(16, and(b, not(sub(shl(1, f), 1))))
+                    cnt := sub(cnt, 1)
                 }
+                // the last group counts only the outputs left (the fields past them are masked)
+                if gt(add(i, cnt), len) { cnt := sub(len, i) }
+                // t - 3q on the fields >= 3q (t < 5q), then + (2q - x_i) on the sixteen fields
+                // from index i: the sum is below 5q and reduced once, by the quotient estimate
+                // j from the top four bits (never above the quotient, at most one below) and
+                // a conditional -q
+                L := sub(L, mul(shr(15, and(and(add(and(L, _S_7FFF), _S_K3Q), L), _H16)), 36867))
+                let u := shl(4, and(i, 15))
+                let ptr := add(cp, shl(5, shr(4, i)))
+                L := add(L, or(shr(u, mload(ptr)), shl(sub(256, u), mload(add(ptr, 32)))))
+                u := and(shr(12, L), _S_F)
+                u := sub(and(shr(5, mul(add(u, _S_1), 11)), _S_F), and(shr(4, add(u, _S_14)), _S_1))
+                L := sub(L, mul(u, 12289))
+                L := sub(L, mul(shr(15, and(add(L, _S_CQ), _H16)), 12289))
+                // fold to |centred|: r >= 6145 takes q - r; unused fields masked
+                u := and(add(L, _CEN16), _H16)
+                u := or(u, sub(u, shr(15, u)))
+                L := and(xor(L, and(u, xor(L, sub(_Q16, L)))), sub(shl(shl(4, cnt), 1), 1))
+                // sum of the sixteen squares: even fields against the reversed odd ones
+                u := or(shl(128, L), shr(128, L))
+                u := or(shl(64, and(u, _M64LO)), shr(64, and(u, _M64HI)))
+                u := or(shl(32, and(u, _M32LO)), shr(32, and(u, _M32HI)))
+                u := or(shl(16, and(u, _M16LO)), shr(16, and(u, _M16HI)))
+                norm := add(norm, shr(224, mul(and(L, _M16LO), and(shr(16, u), _M16LO))))
+                norm := add(norm, shr(224, mul(and(shr(16, L), _M16LO), and(u, _M16LO))))
+                i := add(i, cnt)
+                if eq(i, len) { lp := lend }
             }
+            // the lanes left (st + 544 - 32m .. st + 512) go in front of the state
+            for { let k := 0 } lt(k, m) { k := add(k, 1) } {
+                mstore(add(sub(st, shl(5, m)), shl(5, k)), mload(add(lend, shl(5, k))))
+            }
+            carry := m
         }
-        if (i == 512) break;
+        if (i == len) break;
         _f1600Resident(st, helper);
     }
 }
 
-/// @notice falcon_core on the eight-lane chain: accepts iff s2 is in range,
-///         and ||s2||^2 + ||h - s1||^2 <= sigBound with s1 = INTT(NTT(s2) o h)
+/// @notice squared norm ||s2||^2 + ||h - s1||^2 of a Falcon-512 signature, with
+///         s1 = INTT(NTT(s2) o NTT(h)) from the key in subring form (see falconProduct8)
+///         and h = hashToPointNIST(salt, msgHash); type(uint256).max when s2 or the key
+///         has a field >= q
+function falcon_norm8(
+    bytes memory salt,
+    bytes memory msgHash,
+    address helper,
+    uint256[] memory s2,
+    uint256[] memory ntth
+) view returns (uint256 norm) {
+    (uint256 outOfRange, uint256 n2) = _s2NormCompact(s2);
+    if (outOfRange != 0) return type(uint256).max;
+    (uint256[] memory s1, uint256 badKey) = falconProduct8(s2, ntth);
+    if (badKey != 0) return type(uint256).max;
+    norm = n2 + hashToPointNormS1c(salt, msgHash, helper, s1, 512);
+}
+
+/// @notice falcon_core on the eight-lane chain: accepts iff s2 and the key (in its
+///         subring form, see falconProduct8) are in range, and
+///         ||s2||^2 + ||h - s1||^2 <= sigBound with s1 = INTT(NTT(s2) o NTT(h))
 ///         and h = hashToPointNIST(salt, msgHash).
 function falcon_core8(
     bytes memory salt,
@@ -262,9 +258,5 @@ function falcon_core8(
     uint256[] memory ntth
 ) view returns (bool) {
     if (s2.length != 32 || ntth.length != 32) return false;
-    (uint256 outOfRange, uint256 norm) = _s2NormCompact(s2);
-    if (outOfRange != 0) return false;
-    uint256[] memory s1 = falconProduct8(s2, ntth);
-    norm += hashToPointNormS1(salt, msgHash, helper, s1);
-    return norm <= sigBound;
+    return falcon_norm8(salt, msgHash, helper, s2, ntth) <= sigBound;
 }

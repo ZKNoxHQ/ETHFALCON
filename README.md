@@ -96,13 +96,14 @@ make bench
 | ZKNOX_falcon_fast.verify       | NIST, external Keccak-f[1600] helper (EXTCODEHASH-bound)       | 1.96M | :white_check_mark:|
 | ZKNOX_falcon_turbo.verify       | NIST, + packed SWAR NTT       | 1.33M | :white_check_mark:|
 | ZKNOX_falcon_fused.verify       | NIST, + fused radix-8 NTT, Yul sampler, SWAR norms (solc 0.8.30 via-IR, `optimizer_runs = 1000000`)       | 0.73M | :white_check_mark:|
-| ZKNOX_falcon8.verify       | NIST, + eight 32-bit lanes with Montgomery R = 2^16, norm folded into hash-to-point, resident replicated SHAKE lanes, our own Keccak-f[1600] helper (`test/f1600_zknox.hex`, `pythonref/gen_keccak_helper.py`)       | 0.65M | :white_check_mark:|
+| ZKNOX_falcon8.verify       | NIST, + eight 32-bit lanes with Montgomery R = 2^16, product in the subrings X^8 - zeta_w (key given in that form, one mul / mulmod per word), sixteen-candidate sampler on 16-bit fields with the norm folded into hash-to-point, resident replicated SHAKE lanes, our own Keccak-f[1600] helper (`test/f1600_zknox.hex`, `pythonref/gen_keccak_helper.py`: two-opcode rotations, ten lanes kept on the stack)       | 0.45M | :white_check_mark:|
 | ZKNOX_ethfalcon.verify       | EVM Friendly      | 1.5 M | :white_check_mark:|
 | ZKNOX_epervier.verify       | Recover EVM friendly      | 1.6 M | :white_check_mark:|
 
 
 More benchmark details for both solidity code and python  available [here](./doc/benchmarks.md).
 Those are measured on compacted polynomial representation. For decompressed/kats, add 900K to benchmarks.
+A per-function, per-opcode gas profile of a `verify` call (py-evm on the forge build output) is given by `pythonref/profile_evm.py`; `pythonref/kat_calldata.py` writes the KAT calldata it takes. The eight-lane verifier runs the 100 NIST round-3 KAT vectors (`pythonref/gen_falcon_vectors.py 512`, `test/falcon512_vectors.json`).
 
 ## EXAMPLE
 

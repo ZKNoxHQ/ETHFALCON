@@ -1,34 +1,40 @@
 #!/usr/bin/env python3
-# gen_ntt8.py -- emits src/ZKNOX_NTT_falcon8.sol: the Falcon-512 transform
-# chain s1 = INTT(NTT(s2) o h) on EIGHT 32-bit lanes per word, Montgomery
-# reduction with R = 2^16. Schedule and bounds validated by
-# pythonref/model_ntt8.py against the scalar transforms.
+# gen_ntt8.py -- emits src/ZKNOX_NTT_falcon8.sol: the Falcon-512 chain
+# s1 = INTT(NTT(s2) o NTT(h)) on EIGHT 32-bit lanes per word, Montgomery reduction with
+# R = 2^16, the product done in the 64 subrings X^8 - zeta_w with the key given in that
+# form, the result in compact form (16-bit fields 2q - x) for the norm sampler. Biases
+# and reductions come from the exact per-coefficient bound analysis of
+# pythonref/sched512.py (pythonref/sched.py); pythonref/model_ntt8.py replays the schedule
+# lane by lane against the scalar transforms.
 #
 #   python3 pythonref/gen_ntt8.py > src/ZKNOX_NTT_falcon8.sol && forge fmt src/ZKNOX_NTT_falcon8.sol
 #
-# Why eight lanes: with R = 2^16 the Montgomery correction multiply
-# ((x & 0xffff) * 12287) fits a 32-bit lane, where a Barrett step needs 64
-# bits for x * M40. Half the word-butterflies of the four-lane transform in
-# every word-aligned layer (Montgomery R = 2^16, -q^-1 = 12287, biases
-# 2q,2q,2q,3q,3q,4q, Barrett M = 21 to bring lanes back below 2q, sums held
-# below 4q on the way back, 1/512 folded into the last layer).
+# Why eight lanes: with R = 2^16 the Montgomery correction multiply ((x & 0xffff) * 12287)
+# fits a 32-bit lane, where a Barrett step needs 64 bits for x * M40. Half the
+# word-butterflies of the four-lane transform in every word-aligned layer.
 #
 # Layout: 64 words, coefficient 8w + j in lane j (bits 32j .. 32j+31) of word w.
-# Forward: pass A (t = 256, 128, 64) reads the compact s2 (16 x 16-bit fields
-# per word) and spreads each half word to eight lanes; pass B (t = 32, 16, 8);
-# in-word kernel: Barrett M = 21 to < 2q, t = 4, 2, 1 in scalars, pointwise by
-# the compact key (mulmod), inverse t = 1, 2, 4 in scalars (canonical out);
-# pass B' (t = 8, 16, 32) and pass A' (t = 64, 128, 256 with 1/512 folded)
-# keep lanes < 4q, output lanes < 2q.
+# Forward: pass A (t = 256, 128, 64) reads the compact s2 (16 x 16-bit fields per word)
+# and spreads each half word to eight lanes; pass B (t = 32, 16, 8); the word w is then
+# s2 mod X^8 - zeta_w (zeta_2u = fw[32 + u], zeta_2u+1 = -fw[32 + u]) and the kernel
+# multiplies it in that ring by the key word (the key in the same form, two residues
+# interleaved per word, fields < q, range-checked on the way): Barrett M = 21 to < 2q,
+# the 512-bit product by the eight key fields on 32-bit lanes (mul, mulmod by 2^256 - 1)
+# split into its low word (the accumulator) and its high word (the wrap, times zeta),
+# REDC(hi) * zeta R + lo, REDC. Pass B' (t = 8, 16, 32) and pass A' (t = 64, 128, then
+# t = 256 folded with 1/64 and the kernel's R) with the Barretts of the schedule; the
+# fold stores 2q - x (x < 2q) gathered into the compact result.
 import os
 import re
 import sys
 
-q = 12289
-R = 1 << 16
-QINV = 12287
-D1 = None
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sched512 as S  # noqa: E402
 
+q, R = S.q, S.R
+FW, INV, ZETAM = S.FW, S.INV, S.ZETAM
+
+# the tables of the four-lane packed transforms (test/ntt8.t.sol compares against them)
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = open(os.path.join(HERE, "..", "src", "ZKNOX_NTT_falcon_packed.sol")).read()
 ARRAYS = re.findall(r"uint256\[32\] memory psirev = \[(.*?)\];", SRC, re.S)
@@ -39,15 +45,14 @@ def parse(a):
     return [(w[i >> 4] >> (16 * (i & 15))) & 0xFFFF for i in range(512)]
 
 
-FW, INV = parse(ARRAYS[0]), parse(ARRAYS[1])
-D1 = (INV[1] * 128) % q
+assert parse(ARRAYS[0]) == FW and parse(ARRAYS[1]) == INV, "psirev tables differ from sched512"
 
 
 def mont(x):
     return (x * R) % q
 
 
-# tables: aligned-layer entries (1..63) in Montgomery form, in-word entries plain
+# tables: aligned-layer entries (1..63) in Montgomery form, the rest plain (unused)
 def table(t):
     return [mont(t[i]) if 1 <= i else t[i] for i in range(512)]
 
@@ -74,7 +79,22 @@ def RED(v):
     return f"{v} := shr(16, add({v}, mul(and(mul(and({v}, _M16), 12287), _M16), 12289)))"
 
 
-B = {1: "_Q8_1", 2: "_Q8_2", 3: "_Q8_3", 4: "_Q8_4"}
+def BAR(v):
+    """Barrett M = 21, eight lanes: x < 2^19 -> < 2q"""
+    return f"{v} := sub({v}, mul(and(shr(18, mul({v}, 21)), _Q5), 12289))"
+
+
+# ---- the schedule: biases per layer and the sums reduced on the way back ----
+PROD = S.spec_product(S.PROD_PRE, S.PROD_RED)
+BIAS, LOG, _ = S.analyze(PROD)
+assert [st[0] for st in PROD] == ["ct"] * 6 + ["bar", "sub"] + ["gs"] * 5 + ["fold"]
+FWK = BIAS[0:6]  # t = 256 .. 8
+INVK = BIAS[6:11]  # t = 8 .. 128
+FOLDK = BIAS[11]
+RED_T = set(S.PROD_RED)
+assert not S.PROD_PRE, "pre-Barretts in front of aligned layers are not emitted"
+KS = sorted(set(FWK + INVK + [FOLDK]))
+B = {k: f"_Q8_{k}" for k in KS}
 
 
 def ct_octet(ld, st, tw, K):
@@ -132,16 +152,24 @@ def ct_octet(ld, st, tw, K):
     return L
 
 
-COND4 = "sub({s}, mul(shr(17, and(add({s}, _C17), _G17)), 49156))"
+def gather(x):
+    """8 lanes (values < 2^16) -> half word of 8 fields of 16 bits: each step pulls the odd
+    group down next to the even one, the vacated upper half of the pair masked off"""
+    return [
+        f"{x} := and(or({x}, shr(16, {x})), _G0246)",
+        f"{x} := and(or({x}, shr(32, {x})), _G0145)",
+        f"{x} := and(or({x}, shr(64, {x})), _LO128)",
+    ]
 
 
 def gs_octet(ld, st, tw, K, red, last=False):
-    """Gentleman-Sande radix-8 body; K = biases, red = which layers reduce their sums
-    (conditional -4q). If last, layer 3 folds 1/512: sums * 128, differences * D1."""
+    """Gentleman-Sande radix-8 body; K = biases, red = which layers Barrett their sums.
+    If last, layer 3 is the fold: sums * CNR, differences * DNR, stored as 2q - x
+    gathered into the compact output (st(k, expr) then stores a half word)."""
     b1, b2, b3 = B[K[0]], B[K[1]], B[K[2]]
 
-    def S(expr, layer):
-        return COND4.format(s=expr) if red[layer] else expr
+    def S_(expr, layer):
+        return f"sub({expr}, mul(and(shr(18, mul({expr}, 21)), _Q5), 12289))" if red[layer] else expr
 
     L = ["let b0, b1, b2, b3", "{"]
     L += [
@@ -149,19 +177,19 @@ def gs_octet(ld, st, tw, K, red, last=False):
         f"    let v := {ld(1)}",
         f"    let t := mul(sub(add(u, {b1}), v), {tw['S3'][0]})",
         "    " + RED("t"),
-        f"    u := {S('add(u, v)', 0)}",
+        f"    u := {S_('add(u, v)', 0)}",
         f"    v := {ld(2)}",
         f"    let w := {ld(3)}",
         f"    let s := mul(sub(add(v, {b1}), w), {tw['S3'][1]})",
         "    " + RED("s"),
-        f"    v := {S('add(v, w)', 0)}",
+        f"    v := {S_('add(v, w)', 0)}",
         f"    w := mul(sub(add(u, {b2}), v), {tw['S2a']})",
         "    " + RED("w"),
-        f"    b0 := {S('add(u, v)', 1)}",
+        f"    b0 := {S_('add(u, v)', 1)}",
         "    b2 := w",
         f"    w := mul(sub(add(t, {b2}), s), {tw['S2a']})",
         "    " + RED("w"),
-        f"    b1 := {S('add(t, s)', 1)}",
+        f"    b1 := {S_('add(t, s)', 1)}",
         "    b3 := w",
         "}",
         "{",
@@ -169,35 +197,39 @@ def gs_octet(ld, st, tw, K, red, last=False):
         f"    let v := {ld(5)}",
         f"    let t := mul(sub(add(u, {b1}), v), {tw['S3'][2]})",
         "    " + RED("t"),
-        f"    u := {S('add(u, v)', 0)}",
+        f"    u := {S_('add(u, v)', 0)}",
         f"    v := {ld(6)}",
         f"    let w := {ld(7)}",
         f"    let s := mul(sub(add(v, {b1}), w), {tw['S3'][3]})",
         "    " + RED("s"),
-        f"    v := {S('add(v, w)', 0)}",
+        f"    v := {S_('add(v, w)', 0)}",
         f"    w := mul(sub(add(u, {b2}), v), {tw['S2b']})",
         "    " + RED("w"),
-        f"    u := {S('add(u, v)', 1)}",
+        f"    u := {S_('add(u, v)', 1)}",
         f"    v := mul(sub(add(t, {b2}), s), {tw['S2b']})",
         "    " + RED("v"),
-        f"    t := {S('add(t, s)', 1)}",
+        f"    t := {S_('add(t, s)', 1)}",
     ]
     for lo, hi, k in (("b0", "u", 0), ("b1", "t", 1), ("b2", "w", 2), ("b3", "v", 3)):
         if last:
             L += [
-                f"    s := mul(sub(add({lo}, {b3}), {hi}), {D1R})",
+                f"    s := mul(sub(add({lo}, {b3}), {hi}), {S.DNR})",
                 "    " + RED("s"),
-                f"    {st(k + 4, 'sub(_CPL, s)')}",
-                f"    s := mul(add({lo}, {hi}), {C128R})",
+                "    s := sub(_Q8_2, s)",
+                *["    " + g for g in gather("s")],
+                f"    {st(k + 4, 's')}",
+                f"    s := mul(add({lo}, {hi}), {S.CNR})",
                 "    " + RED("s"),
-                f"    {st(k, 'sub(_CPL, s)')}",
+                "    s := sub(_Q8_2, s)",
+                *["    " + g for g in gather("s")],
+                f"    {st(k, 's')}",
             ]
         else:
             L += [
                 f"    s := mul(sub(add({lo}, {b3}), {hi}), {tw['S1']})",
                 "    " + RED("s"),
                 f"    {st(k + 4, 's')}",
-                f"    {st(k, S(f'add({lo}, {hi})', 2))}",
+                f"    {st(k, S_(f'add({lo}, {hi})', 2))}",
             ]
     L.append("}")
     return L
@@ -211,6 +243,14 @@ def stp(k, e, stride):
     return f"mstore(p, {e})" if k == 0 else f"mstore(add(p, {hex(k * stride)}), {e})"
 
 
+def sto(k, e):
+    """the fold's store: the gathered half word of lane word i + 8k (k < 4: sums, else
+    differences, 32 words further) OR-ed into half ks of compact word (i >> 1) + 4k"""
+    off = 0x80 * (k % 4) + (0x200 if k >= 4 else 0)
+    dst = "op" if off == 0 else f"add(op, {hex(off)})"
+    return f"mstore({dst}, or(mload({dst}), shl(ks, {e})))"
+
+
 # pass A reads the compact input: octet word i + 8k is half (i & 1) of compact
 # word (i >> 1) + 4k; the half is spread from eight 16-bit fields to eight lanes
 SPREAD = (
@@ -222,100 +262,53 @@ SPREAD = (
 )
 
 
-def tw16(off):
-    """a plain or Montgomery 16-bit table entry at byte offset `off` (an expression)"""
-    return f"and(shr(240, mload(add(tb, {off}))), 0xffff)"
-
-
-fwA = {"S1": hex(mont(FW[1])), "S2a": hex(mont(FW[2])), "S2b": hex(mont(FW[3])), "S3": [hex(mont(FW[4 + k])) for k in range(4)]}
 def twp(ptr, off=0):
     """a 16-bit table entry at a running pointer (plus a small constant offset)"""
     src = ptr if off == 0 else f"add({ptr}, {off})"
     return f"and(shr(240, mload({src})), 0xffff)"
 
 
+fwA = {"S1": hex(mont(FW[1])), "S2a": hex(mont(FW[2])), "S2b": hex(mont(FW[3])), "S3": [hex(mont(FW[4 + k])) for k in range(4)]}
 # t1 -> entry 8+b (2 bytes per octet), t2 -> entries 16+2b, 17+2b (4 bytes), t3 -> entries 32+4b.. (8 bytes)
 fwB = {"S1": twp("t1"), "S2a": twp("t2"), "S2b": twp("t2", 2), "S3": [twp("t3", 2 * k) for k in range(4)]}
 invB = fwB
 invA = {"S1": "0", "S2a": hex(mont(INV[2])), "S2b": hex(mont(INV[3])), "S3": [hex(mont(INV[4 + k])) for k in range(4)]}
 
 
-C128R = (128 * R) % q
-D1R = (D1 * R) % q
-
-
-def inword():
-    """SWAR kernel on one packed word, no lane variables: forward t = 4 (bias
-    5q, straight from lanes < 17q), t = 2 (6q), Barrett to < 2q, t = 1 (2q),
-    pointwise straight from lanes < 4q by the
-    plain key fields through one REDC (a factor R^-1 stays on the values and is
-    cancelled by the constants of the last inverse layer), inverse t = 1 (5q),
-    t = 2 (10q), Barrett, t = 4 (2q); output lanes < 4q."""
-    BAR = "W := sub(W, mul(and(shr(18, mul(W, 21)), _Q5), 12289))"
-    L = ["let W := mload(p)"]
-    # forward t = 4 straight from lanes < 17q (bias 5q): lanes 4..7 against 0..3, twiddle fw[64+w] at byte 128+2w
-    L += [
-        "let V := mul(shr(128, W), and(shr(240, mload(t1)), 0xffff))",
-        RED("V"),
-        "let lo := and(W, _LO128)",
-        "W := or(add(lo, V), shl(128, sub(add(lo, _Q5LO), V)))",
+def subring():
+    """product of two words (the residues mod X^8 - zeta_2u and X^8 - zeta_2u+1) by the
+    key word holding the two residues of the key interleaved (field 2j + s = coefficient
+    j of residue 2u + s), the key word range-checked (bad accumulates a nonzero value iff
+    a field is >= q), per word: Barrett to < 2q, the 512-bit product W * K (K the eight
+    key fields on 32-bit lanes) split into its low word (lane k = the products with
+    m + j = k) and high word (the lanes that fall off the top: the wrap, times zeta),
+    hi = mulmod(W, K, 2^256 - 1) - lo - [mm < lo], REDC(hi) * zeta R + lo, REDC (the
+    values carry R^-1, cancelled by the constants of the fold)."""
+    L = [
+        "let C := mload(kp)",
+        # C >= q on a field  <=>  bit 15 or 14 of the field, or bit 14 of ((C & 0x3fff) + 2^14 - q)
+        "bad := or(bad, or(and(C, _K_HI), and(add(and(C, _K_LO), _K_CQ), _K_B14)))",
     ]
-    # t = 2 (bias 6q): lanes (2,3)->(0,1) with fw[128+2w], (6,7)->(4,5) with fw[129+2w]; the two fields at byte 256+4w
-    L += [
-        "V := shr(224, mload(t2))",
-        "lo := and(shr(64, W), _M0145)",
-        "V := or(and(mul(lo, shr(16, V)), _M01), and(mul(lo, and(V, 0xffff)), _M45))",
-        RED("V"),
-        "lo := and(W, _M0145)",
-        "W := or(add(lo, V), shl(64, sub(add(lo, _Q6_0145), V)))",
-        BAR,
-    ]
-    # t = 1: lanes (1,3,5,7)->(0,2,4,6) with fw[256+4w+k], four fields at byte 512+8w
-    L += [
-        "V := shr(192, mload(t3))",
-        "lo := and(shr(32, W), _M0246)",
-        "V := or(or(and(mul(lo, shr(48, V)), _LN0), and(mul(lo, and(shr(32, V), 0xffff)), _LN2)), or(and(mul(lo, and(shr(16, V), 0xffff)), _LN4), and(mul(lo, and(V, 0xffff)), _LN6)))",
-        RED("V"),
-        "lo := and(W, _M0246)",
-        "W := or(add(lo, V), shl(32, sub(add(lo, _Q2_0246), V)))",
-    ]
-    # pointwise straight from lanes < 4q, by the eight key fields of half (w & 1) of compact key word w >> 1
-    L += ["V := shr(ks, mload(kp))"]
-    terms = [f"and(mul(W, {'and(V, 0xffff)' if j == 0 else f'and(shr({16 * j}, V), 0xffff)'}), _LN{j})" for j in range(8)]
-    L += [f"W := or(or(or({terms[0]}, {terms[1]}), or({terms[2]}, {terms[3]})), or(or({terms[4]}, {terms[5]}), or({terms[6]}, {terms[7]})))", RED("W")]
-    # inverse t = 1: (a, b) = lanes (2k, 2k+1): sums in 2k, red((a + 3q - b) S) in 2k+1; inv[256+4w+k] at byte 512+8w
-    L += [
-        "V := shr(192, mload(add(t3, 1024)))",
-        "lo := and(W, _M0246)",
-        "W := and(shr(32, W), _M0246)",
-        "let d := sub(add(lo, _Q5_0246), W)",
-        "lo := add(lo, W)",
-        "W := or(or(and(mul(d, shr(48, V)), _LN0), and(mul(d, and(shr(32, V), 0xffff)), _LN2)), or(and(mul(d, and(shr(16, V), 0xffff)), _LN4), and(mul(d, and(V, 0xffff)), _LN6)))",
-        RED("W"),
-        "W := or(lo, shl(32, W))",
-    ]
-    # inverse t = 2: (0,2),(1,3) with inv[128+2w]; (4,6),(5,7) with inv[129+2w]
-    L += [
-        "V := shr(224, mload(add(t2, 1024)))",
-        "lo := and(W, _M0145)",
-        "W := and(shr(64, W), _M0145)",
-        "d := sub(add(lo, _Q10_0145), W)",
-        "lo := add(lo, W)",
-        "W := or(and(mul(d, shr(16, V)), _M01), and(mul(d, and(V, 0xffff)), _M45))",
-        RED("W"),
-        "W := or(lo, shl(64, W))",
-        BAR,
-    ]
-    # inverse t = 4: (i, i+4) with inv[64+w]
-    L += [
-        "V := and(shr(240, mload(add(t1, 1024))), 0xffff)",
-        "lo := and(W, _LO128)",
-        "W := shr(128, W)",
-        "d := mul(sub(add(lo, _Q2LO), W), V)",
-        RED("d"),
-        "mstore(p, or(add(lo, W), shl(128, d)))",
-    ]
+    for s in (0, 1):
+        pp = "p" if s == 0 else "add(p, 32)"
+        zz = "zp" if s == 0 else "add(zp, 2)"
+        L += [
+            f"{'let ' if s == 0 else ''}W := mload({pp})",
+            BAR("W"),
+            f"{'let ' if s == 0 else ''}K := and({'C' if s == 0 else 'shr(16, C)'}, _M16)",
+            f"{'let ' if s == 0 else ''}lo := mul(W, K)",
+            f"{'let ' if s == 0 else ''}hi := mulmod(W, K, not(0))",
+            "hi := sub(sub(hi, lo), lt(hi, lo))",
+            RED("hi"),
+            f"W := add(lo, mul(hi, shr(240, mload({zz}))))",
+            RED("W"),
+            f"mstore({pp}, W)",
+        ]
     return L
+
+
+def fmt_log():
+    return [f"//     {label:<34} lanes <= {m} ({m / q:.3f} q)" for label, m in LOG]
 
 
 out = f"""// SPDX-License-Identifier: MIT
@@ -325,62 +318,50 @@ out = f"""// SPDX-License-Identifier: MIT
 // FILE: ZKNOX_NTT_falcon8.sol
 // GENERATED by pythonref/gen_ntt8.py -- do not edit by hand.
 //
-// s1 = INTT(NTT(s2) o h) for Falcon-512 on EIGHT 32-bit lanes per word with a
+// s1 = INTT(NTT(s2) o NTT(h)) for Falcon-512 on EIGHT 32-bit lanes per word with a
 // Montgomery reduction (R = 2^16, -q^-1 mod R = 12287): the correction multiply
 // ((x & 0xffff) * 12287) fits a 32-bit lane, where the Barrett step of the
 // four-lane transform needs 64 bits for x * M40. Half the word-butterflies in
-// every word-aligned layer.
+// every word-aligned layer. The product is done in the 64 subrings reached after
+// the t = 8 layer, with the key given in that form, and returned in compact form.
 //
 // Layout: 64 words, coefficient 8w + j in lane j (bits 32j..32j+31) of word w.
-//   pass A   t = 256, 128, 64 read from the compact s2, biases 2q, 2q, 2q
-//   pass B   t = 32, 16, 8, biases 3q, 3q, 4q (lanes < 17q)
-//   in-word  SWAR on the packed word: t = 4, 2 (biases 5q, 6q, straight from
-//            lanes < 17q), Barrett M = 21 to < 2q, t = 1 (2q); pointwise by
-//            the compact key straight from lanes < 4q in one REDC (the values
-//            then carry a factor R^-1); inverse t = 1, 2, 4 (biases 5q, 10q,
-//            2q with a Barrett before t = 4)
-//   pass B'  t = 8, 16, 32, bias 4q, sums reduced by 4q (lanes < 4q)
-//   pass A'  t = 64, 128 (bias 4q, sums reduced), t = 256 folded with 1/512
-//            and the missing R: sums * {C128R} (= 128R mod q), differences
-//            * {D1R} (= inv[1]*128R mod q)
-// Output lanes stored as 3q + 6144 - s1_i (s1_i < 3q). Every bound is asserted
-// by pythonref/model_ntt8.py.
+//   pass A   t = 256, 128, 64 read from the compact s2, biases {FWK[0]}q, {FWK[1]}q, {FWK[2]}q
+//   pass B   t = 32, 16, 8, biases {FWK[3]}q, {FWK[4]}q, {FWK[5]}q
+//   kernel   word w is s2 mod X^8 - zeta_w (zeta_2u = psirev[32 + u], zeta_2u+1 =
+//            -psirev[32 + u]) and is multiplied by h mod X^8 - zeta_w, read from the
+//            key word u (the residues 2u and 2u + 1 interleaved, field 2j + s =
+//            coefficient j of residue 2u + s; the fields range-checked): Barrett M = 21
+//            to < 2q, the 512-bit product by the eight key fields on 32-bit lanes (mul
+//            and mulmod by 2^256 - 1) split into its low word (lane k = the products
+//            with m + j = k) and its high word (the lanes that fall off the top: the
+//            wrap, times zeta), REDC(hi) * zeta R + lo, REDC (the values then carry a
+//            factor R^-1)
+//   pass B'  t = 8, 16, 32, biases {INVK[0]}q, {INVK[1]}q, {INVK[2]}q{", sums Barrett at t = " + ", ".join(str(t) for t in (8, 16, 32) if t in RED_T) if any(t in RED_T for t in (8, 16, 32)) else ""}
+//   pass A'  t = 64, 128, biases {INVK[3]}q, {INVK[4]}q{", sums Barrett at t = " + ", ".join(str(t) for t in (64, 128) if t in RED_T) if any(t in RED_T for t in (64, 128)) else ""}, then t = 256 folded
+//            (bias {FOLDK}q) with 1/64 (six layers) and the missing R: sums * {S.CNR}
+//            (= 1024R mod q), differences * {S.DNR} (= inv[1]*1024R mod q), stored as
+//            2q - x (x < 2q congruent to s1_i) gathered into the compact result
+// Biases, Barretts (M = 21) and REDC locality come from the exact per-coefficient bound
+// analysis of pythonref/sched512.py (actual twiddle of every butterfly); maxima:
+{chr(10).join(fmt_log())}
+// Every bound is replayed by pythonref/model_ntt8.py.
 // Twiddle tables: 2 x 512 big-endian uint16 in one constant (forward, then
-// inverse; entries 1..511 in Montgomery form), copied from code, read by
-// unaligned mload at running pointers.
+// inverse; entries 1..511 in Montgomery form), then the 64 subring constants
+// zeta_w R mod q, copied from code, read by unaligned mload at running pointers.
 pragma solidity ^0.8.25;
 
 uint256 constant _M16 = {hx(rep8(0xFFFF))};
 uint256 constant _Q5 = {hx(rep8(0x1F))};
-uint256 constant _Q8_1 = {hx(rep8(q))};
-uint256 constant _Q8_2 = {hx(rep8(2 * q))};
-uint256 constant _Q8_3 = {hx(rep8(3 * q))};
-uint256 constant _Q8_4 = {hx(rep8(4 * q))};
-uint256 constant _C17 = {hx(rep8((1 << 17) - 4 * q))};
-// the output is stored complemented: lane = 3q + 6144 - s1_i (in (6144, 43011]),
-// the term the norm sampler adds to each hash candidate
-uint256 constant _CPL = {hx(rep8(3 * q + 6144))};
-// in-word SWAR: lane groups and biases
-uint256 constant _M0145 = {hx(0xFFFFFFFFFFFFFFFF | (0xFFFFFFFFFFFFFFFF << 128))};
-uint256 constant _M0246 = {hx(sum(0xFFFFFFFF << (64 * i) for i in range(4)))};
-uint256 constant _M01 = 0xffffffffffffffff;
-uint256 constant _M45 = {hx(0xFFFFFFFFFFFFFFFF << 128)};
-uint256 constant _LN0 = 0xffffffff;
-uint256 constant _LN1 = {hx(0xFFFFFFFF << 32)};
-uint256 constant _LN2 = {hx(0xFFFFFFFF << 64)};
-uint256 constant _LN3 = {hx(0xFFFFFFFF << 96)};
-uint256 constant _LN4 = {hx(0xFFFFFFFF << 128)};
-uint256 constant _LN5 = {hx(0xFFFFFFFF << 160)};
-uint256 constant _LN6 = {hx(0xFFFFFFFF << 192)};
-uint256 constant _LN7 = {hx(0xFFFFFFFF << 224)};
-uint256 constant _Q2LO = {hx(sum(2 * q << (32 * i) for i in range(4)))};
-uint256 constant _Q5LO = {hx(sum(5 * q << (32 * i) for i in range(4)))};
-uint256 constant _Q2_0145 = {hx(sum(2 * q << (32 * i) for i in (0, 1, 4, 5)))};
-uint256 constant _Q6_0145 = {hx(sum(6 * q << (32 * i) for i in (0, 1, 4, 5)))};
-uint256 constant _Q2_0246 = {hx(sum(2 * q << (32 * i) for i in (0, 2, 4, 6)))};
-uint256 constant _Q5_0246 = {hx(sum(5 * q << (32 * i) for i in (0, 2, 4, 6)))};
-uint256 constant _Q10_0145 = {hx(sum(10 * q << (32 * i) for i in (0, 1, 4, 5)))};
-uint256 constant _G17 = {hx(rep8(1 << 17))};
+{chr(10).join(f"uint256 constant {B[k]} = {hx(rep8(k * q))};" for k in KS)}
+// key range check on sixteen 16-bit fields
+uint256 constant _K_HI = {hx(sum(0xC000 << (16 * i) for i in range(16)))};
+uint256 constant _K_LO = {hx(sum(0x3FFF << (16 * i) for i in range(16)))};
+uint256 constant _K_CQ = {hx(sum(((1 << 14) - q) << (16 * i) for i in range(16)))};
+uint256 constant _K_B14 = {hx(sum(0x4000 << (16 * i) for i in range(16)))};
+// gather of eight lanes into eight 16-bit fields
+uint256 constant _G0246 = {hx(sum(0xFFFFFFFF << (64 * i) for i in range(4)))};
+uint256 constant _G0145 = {hx(0xFFFFFFFFFFFFFFFF | (0xFFFFFFFFFFFFFFFF << 128))};
 // spread of eight 16-bit fields (a half compact word) to eight lanes
 uint256 constant _LO128 = 0xffffffffffffffffffffffffffffffff;
 uint256 constant _L64x8 = 0xffffffffffffffff;
@@ -390,8 +371,8 @@ uint256 constant _SB = {hx((0xFFFFFFFF << 32) | (0xFFFFFFFF << 160))};
 uint256 constant _SC = {hx(sum(0xFFFF << (64 * i) for i in range(4)))};
 uint256 constant _SD = {hx(sum(0xFFFF0000 << (64 * i) for i in range(4)))};
 
-// forward table (1,024 bytes) followed by the inverse table (1,024 bytes)
-bytes constant _TW8 = hex"{hexbytes(table(FW))}{hexbytes(table(INV))}";
+// forward table (1,024 bytes), inverse table (1,024 bytes), subring constants (128 bytes)
+bytes constant _TW8 = hex"{hexbytes(table(FW))}{hexbytes(table(INV))}{hexbytes(ZETAM)}";
 
 /// @dev pass A: octets (i, i+8, ..., i+56) read from the compact s2 and spread
 function _fw8PassA(uint256[] memory c) pure returns (uint256[] memory A) {{
@@ -401,7 +382,7 @@ function _fw8PassA(uint256[] memory c) pure returns (uint256[] memory A) {{
         let p := add(A, 32)
         for {{ let i := 0 }} lt(i, 8) {{ i := add(i, 1) }} {{
 {indent([SPREAD.format(src=("src" if k == 0 else f"add(src, {hex(128 * k)})"), dst=("p" if k == 0 else f"add(p, {hex(256 * k)})")) for k in range(8)], 12)}
-{indent(ct_octet(lambda k: ldp(k, 0x100), lambda k, e: stp(k, e, 0x100), fwA, (2, 2, 2)), 12)}
+{indent(ct_octet(lambda k: ldp(k, 0x100), lambda k, e: stp(k, e, 0x100), fwA, FWK[0:3]), 12)}
             p := add(p, 32)
             src := add(src, mul(32, and(i, 1)))
         }}
@@ -416,7 +397,7 @@ function _fw8PassB(uint256[] memory A, uint256 tb) pure {{
         let t2 := add(tb, 32)
         let t3 := add(tb, 64)
         for {{ let e := add(p, 0x800) }} lt(p, e) {{ p := add(p, 0x100) }} {{
-{indent(ct_octet(lambda k: ldp(k, 0x20), lambda k, e: stp(k, e, 0x20), fwB, (3, 3, 4)), 12)}
+{indent(ct_octet(lambda k: ldp(k, 0x20), lambda k, e: stp(k, e, 0x20), fwB, FWK[3:6]), 12)}
             t1 := add(t1, 2)
             t2 := add(t2, 4)
             t3 := add(t3, 8)
@@ -424,32 +405,31 @@ function _fw8PassB(uint256[] memory A, uint256 tb) pure {{
     }}
 }}
 
-/// @dev in-word kernel on the 64 words, SWAR on the packed word: forward
-///      t = 4, 2, 1, pointwise by the compact key (one REDC, the R^-1 it leaves
-///      is cancelled in the last layer), inverse t = 1, 2, 4; output lanes < 4q
-function _fw8InWord(uint256[] memory A, uint256[] memory pk, uint256 tb) pure {{
+/// @dev product kernel on the 64 words, two per iteration: word w (a residue mod
+///      X^8 - zeta_w) times the key word in that ring, the key word u holding the residues
+///      2u and 2u + 1 interleaved (field 2j + s = coefficient j of residue 2u + s), so
+///      that the even fields are the key lanes of word 2u and the odd ones those of word
+///      2u + 1. Per word: Barrett to < 2q, the 512-bit product by the key lanes split
+///      into its low word (lane k = the products with m + j = k) and its high word (the
+///      wrap, times zeta) with hi = mulmod(W, K, 2^256 - 1) - lo - [mm < lo],
+///      REDC(hi) * zeta R + lo, REDC (the R^-1 it leaves is cancelled in the fold).
+///      Returns nonzero iff a field of the key is >= q (the kernel sums eight products
+///      per lane and needs the key canonical; the caller then rejects).
+function _fw8Sub(uint256[] memory A, uint256[] memory pk, uint256 tb) pure returns (uint256 bad) {{
     assembly ("memory-safe") {{
         let p := add(A, 32)
-        // running twiddle pointers: fw[64+w] at tb+128+2w, fw[128+2w] at tb+256+4w,
-        // fw[256+4w] at tb+512+8w; the inverse entries 1,024 bytes further
-        let t1 := add(tb, 128)
-        let t2 := add(tb, 256)
-        let t3 := add(tb, 512)
-        // key: half ks (0 or 128) of the compact word at kp
+        // key word at kp; zeta_2u R, zeta_2u+1 R at zp, zp + 2
         let kp := add(pk, 32)
-        let ks := 0
-        for {{ let e := add(p, 0x800) }} lt(p, e) {{ p := add(p, 32) }} {{
-{indent(inword(), 12)}
-            t1 := add(t1, 2)
-            t2 := add(t2, 4)
-            t3 := add(t3, 8)
-            kp := add(kp, shr(2, ks))
-            ks := xor(ks, 128)
+        let zp := add(tb, 2048)
+        for {{ let e := add(p, 0x800) }} lt(p, e) {{ p := add(p, 64) }} {{
+{indent(subring(), 12)}
+            zp := add(zp, 4)
+            kp := add(kp, 32)
         }}
     }}
 }}
 
-/// @dev pass B': t = 8, 16, 32, bias 4q, sums reduced by 4q: lanes < 4q
+/// @dev pass B': t = 8, 16, 32
 function _inv8PassB(uint256[] memory A, uint256 tb) pure {{
     assembly ("memory-safe") {{
         let p := add(A, 32)
@@ -457,7 +437,7 @@ function _inv8PassB(uint256[] memory A, uint256 tb) pure {{
         let t2 := add(tb, 32)
         let t3 := add(tb, 64)
         for {{ let e := add(p, 0x800) }} lt(p, e) {{ p := add(p, 0x100) }} {{
-{indent(gs_octet(lambda k: ldp(k, 0x20), lambda k, e: stp(k, e, 0x20), invB, (4, 4, 4), (True, True, True)), 12)}
+{indent(gs_octet(lambda k: ldp(k, 0x20), lambda k, e: stp(k, e, 0x20), invB, INVK[0:3], tuple(t in RED_T for t in (8, 16, 32))), 12)}
             t1 := add(t1, 2)
             t2 := add(t2, 4)
             t3 := add(t3, 8)
@@ -465,37 +445,46 @@ function _inv8PassB(uint256[] memory A, uint256 tb) pure {{
     }}
 }}
 
-/// @dev pass A': t = 64, 128, then t = 256 folded with 1/512 and the R of the
-///      pointwise step (sums * 128R, differences * inv[1]*128R); output lanes < 3q
-function _inv8PassA(uint256[] memory A) pure {{
+/// @dev pass A': t = 64, 128, then t = 256 folded with 1/64 and the R of the kernel
+///      (sums * {S.CNR}, differences * {S.DNR}); the output lanes 2q - x (x < 2q) are
+///      gathered into the compact result: lane word w goes to half (w & 1) of word w >> 1
+function _inv8PassA(uint256[] memory A, uint256[] memory out) pure {{
     assembly ("memory-safe") {{
         let p := add(A, 32)
+        let op := add(out, 32)
+        let ks := 0
         for {{ let i := 0 }} lt(i, 8) {{ i := add(i, 1) }} {{
-{indent(gs_octet(lambda k: ldp(k, 0x100), lambda k, e: stp(k, e, 0x100), invA, (4, 4, 4), (True, True, True), last=True), 12)}
+{indent(gs_octet(lambda k: ldp(k, 0x100), sto, invA, INVK[3:5] + [FOLDK], tuple(t in RED_T for t in (64, 128)) + (False,), last=True), 12)}
             p := add(p, 32)
+            op := add(op, shr(2, ks))
+            ks := xor(ks, 128)
         }}
     }}
 }}
 
-/// @notice s1 = INTT(NTT(s2) o h) for a compact s2 (16 coefficients of 16 bits
-///         per word, canonical) and a compact key h; result PACKED on eight
-///         32-bit lanes per word (coefficient 8w + j in lane j), each lane
-///         holding 3q + 6144 - x with x < 3q congruent to s1_i: the term the
-///         norm sampler (ZKNOX_falcon_core8.sol) adds to a hash candidate t
-///         before its mod q, so that (t + lane) mod q - 6144 is the centred
-///         difference h_i - s1_i.
-function falconProduct8(uint256[] memory s2, uint256[] memory h) pure returns (uint256[] memory A) {{
+/// @notice s1 = INTT(NTT(s2) o NTT(h)) for a compact s2 (16 coefficients of 16 bits
+///         per word, canonical) and the key in its SUBRING form (the 64 residues h mod
+///         X^8 - zeta_w after the six aligned NTT layers, zeta_2u = psirev[32 + u] and
+///         zeta_2u+1 = -zeta_2u), word u holding the residues 2u and 2u + 1 interleaved:
+///         field 2j + s (bits 32j + 16s ..) = coefficient j of residue 2u + s. The key
+///         fields must be below q: badKey is nonzero otherwise (the result is then
+///         meaningless and the caller rejects). Result in compact form (32 words,
+///         coefficient 16c + i in field i of word c), each field holding 2q - x with
+///         x < 2q congruent to s1_i (x <= {LOG[-1][1]}): the term the norm sampler
+///         (ZKNOX_falcon_core8.sol) adds to a reduced hash candidate.
+function falconProduct8(uint256[] memory s2, uint256[] memory h) pure returns (uint256[] memory out, uint256 badKey) {{
     require(s2.length == 32 && h.length == 32, "compact length");
     bytes memory tw = _TW8;
     uint256 tb;
     assembly ("memory-safe") {{
         tb := add(tw, 32)
     }}
-    A = _fw8PassA(s2);
+    uint256[] memory A = _fw8PassA(s2);
     _fw8PassB(A, tb);
-    _fw8InWord(A, h, tb);
+    badKey = _fw8Sub(A, h, tb);
     _inv8PassB(A, tb + 1024);
-    _inv8PassA(A);
+    out = new uint256[](32);
+    _inv8PassA(A, out);
 }}
 """
 sys.stdout.write(out)
