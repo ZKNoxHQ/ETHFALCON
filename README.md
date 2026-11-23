@@ -208,7 +208,7 @@ Before Native Account Abstraction is pushed, FALCON can be integrated in a 7702 
 One of Kohaku goals is to integrate these contracts in a 4337 account.
 
 ## SECURITY
-This repository has not been audited. We ran internal audits, and we also thank external developers for their review of the code (@007bsd for finding a vulnerability in the salt computation in some od the signers).
+This repository has not been audited. We ran internal audits, and we also thank external developers for their review of the code (@007bsd for finding a vulnerability in the sampler seed and salt computation in some of the signers).
 
 ## CONCLUSION
 
