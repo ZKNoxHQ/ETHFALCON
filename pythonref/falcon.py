@@ -281,15 +281,16 @@ class PublicKey:
         Create a PublicKey from the NIST-format version.
 
         Format:
-        - 1 byte header: 0x09 or 0x0A (for falcon-1024)
-        - 896 bytes: 512 coefficients, each 14 bits
+        - 1 byte header: 0x00 + logn, i.e. 0x09 (falcon-512) or 0x0A (falcon-1024)
+        - n coefficients of 14 bits each: 896 bytes for n = 512,
+          1792 bytes for n = 1024 (897 and 1793 bytes in total)
 
         Returns:
         The corresponding PublicKey
         """
 
-        if len(pk_bytes) not in (897, 1792):
-            raise ValueError("Invalid public key length (must be 897 or 1792 bytes)")
+        if len(pk_bytes) == 0:
+            raise ValueError("Invalid public key length")
 
         # Check header
         if pk_bytes[0] == 0x09:
@@ -298,6 +299,12 @@ class PublicKey:
             n = 1024
         else:
             raise ValueError("Invalid Falcon public key header")
+
+        if len(pk_bytes) != HEAD_LEN + (n * 14) // 8:
+            raise ValueError(
+                "Invalid public key length (must be 897 bytes for falcon-512 "
+                "or 1793 bytes for falcon-1024)"
+            )
 
         data = pk_bytes[HEAD_LEN:]  # Remove header
 
