@@ -96,8 +96,8 @@ make bench
 | ZKNOX_falcon_fast.verify       | NIST, external Keccak-f[1600] helper (EXTCODEHASH-bound)       | 1.96M | :white_check_mark:|
 | ZKNOX_falcon_turbo.verify       | NIST, + packed SWAR NTT       | 1.33M | :white_check_mark:|
 | ZKNOX_falcon_fused.verify       | NIST, + fused radix-8 NTT, Yul sampler, SWAR norms (solc 0.8.30 via-IR, `optimizer_runs = 1000000`)       | 0.73M | :white_check_mark:|
-| ZKNOX_falcon8.verify       | NIST, + eight 32-bit lanes with Montgomery R = 2^16, product in the subrings X^8 - zeta_w (key given in that form, one mul / mulmod per word), sixteen-candidate sampler on 16-bit fields with the norm folded into hash-to-point, resident replicated SHAKE lanes, our own Keccak-f[1600] helper (`test/f1600_zknox.hex`, `pythonref/gen_keccak_helper.py`: two-opcode rotations, ten lanes kept on the stack)       | 0.45M | :white_check_mark:|
-| ZKNOX_falcon1024.verify       | NIST Falcon-1024 (round 3 KATs), same chain, product, sampler and helper       | 0.85M | :white_check_mark:|
+| ZKNOX_falcon8.verify       | NIST, + eight 32-bit lanes with Montgomery R = 2^16, product in the subrings X^8 - zeta_w (key given in that form, one mul / mulmod per word), sixteen-candidate sampler on 16-bit fields with the norm folded into hash-to-point, resident replicated SHAKE lanes, our own Keccak-f[1600] helper (`test/f1600_zknox.hex`, `pythonref/gen_keccak_helper.py`: valid copies anchored at the top of the word, planned rounds, eleven lanes kept on the stack)       | 0.41M | :white_check_mark:|
+| ZKNOX_falcon1024.verify       | NIST Falcon-1024 (round 3 KATs), same chain, product, sampler and helper       | 0.77M | :white_check_mark:|
 | ZKNOX_ethfalcon.verify       | EVM Friendly      | 1.5 M | :white_check_mark:|
 | ZKNOX_epervier.verify       | Recover EVM friendly      | 1.6 M | :white_check_mark:|
 

@@ -12,7 +12,7 @@ import "./ZKNOX_falcon1024_core.sol";
 
 contract ZKNOX_falcon1024 {
     /// @dev our Keccak-f[1600] helper (test/f1600_zknox.hex), the one ZKNOX_falcon8 binds
-    bytes32 internal constant F1600_CODEHASH = 0xcb38a39af7cf22dae7ae591c848afbb1f6aa0bf2e80e2d49fc889cdadfcf5e89;
+    bytes32 internal constant F1600_CODEHASH = 0x3e4c343bb4881b86e89b9fa29f276ddb3f74e42efbacecc108ebe2b1925c2fc0;
 
     function F1600_CODEHASH_PUBLIC() external pure returns (bytes32) {
         return F1600_CODEHASH;

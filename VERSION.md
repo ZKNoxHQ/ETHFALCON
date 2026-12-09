@@ -1,5 +1,152 @@
 # VERSION.md — changelog
 
+## [unreleased] — 2026-12-09 — Falcon-1024 sur le helper à copies valides en haut du mot — 845 839 → 767 605
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| `ZKNOX_falcon1024.verify`, KAT NIST 0 (`make bench`) | 845 839 | **767 605** (−9,2 %) |
+| moyenne KAT 0..9 / maximum | 861 147 / 910 068 | **780 152** / 822 630 |
+| hash-to-point + norme, KAT 0 (`make bench`) | 651 637 | 573 403 |
+| une permutation, appel chaud (`test/profile1024.t.sol`) | 32 996 | 28 394 |
+| `ZKNOX_falcon8.verify` (branche `exp/pq-verifier-gas`, entrée ci-dessous) | 447 047 | **405 629** |
+
+179/179 tests, dont les 100 KAT NIST de chaque taille. `ZKNOX_falcon1024` se
+lie au nouveau code hash du helper, `0x3e4c343b…925c2fc0` ; aucune autre ligne
+du vérifieur ne change. Le helper, son générateur et ses contrôles sont dans
+l'entrée suivante (fusion de `exp/pq-verifier-gas`) et dans ADR-015.
+
+## [unreleased] — 2026-12-09 — helper Keccak-f[1600] : copies valides en haut du mot, tours planifiés, onze lanes résidentes — 447 047 → 405 629
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| une permutation, interface résidente (mini-EVM `check_keccak_helper.py`) | 32 829 | **28 227** (−14,0 %) |
+| appel chaud mesuré par forge | 32 996 | 28 394 |
+| `ZKNOX_falcon8.verify`, KAT NIST (`make bench`) | 447 047 | **405 629** (−9,3 %) |
+
+158/158 tests, dont les 100 KAT NIST de Falcon-512 et la comparaison au helper
+Fireblocks sur les deux interfaces. Helper de 23 062 octets (21 531 avant,
+1 514 sous la limite EIP-170), code hash `0x3e4c343b…925c2fc0`, mêmes trois
+interfaces (800, 801, éponge), lié par `ZKNOX_falcon8`. Seuls le helper et le
+hash lié changent, aucune ligne du vérifieur.
+
+Par étapes, sur le mini-EVM : 32 829 → 30 136 (rotations par `shl`,
+re-réplication dans ρ) → 28 551 (tours planifiés, lanes échangées par SWAP,
+cinq NOT par tour) → 28 227 (tour 0 lu dans le calldata, faisceau, motif de
+complément). Par tour : 1 351 gas en moyenne avant, 1 090 pour un tour courant,
+1 296 pour un tour qui re-réplique (sept), 1 102 pour le premier, 1 455 pour
+le dernier.
+
+### Copies valides en haut du mot (ADR-015)
+- Un mot est valide sur les bits [lo, 256). `rotl r` devient `shl(r, X)` : lo
+  monte de r, le haut du mot reste valide. Avant, `shr(64 − r, X)` faisait
+  perdre une copie par rotation, et la rotation de θ (`shr(63, C)`) une copie
+  entière, d'où une re-réplication des cinq mots θ à chaque tour.
+- `shl(1, C)` ne coûte qu'un bit à θ. Un tour monte lo de 63 au plus (1 pour
+  θ, 62 pour le plus grand décalage de ρ) : trois tours tiennent dans les 192
+  bits sous la copie haute. Plus aucune re-réplication des mots θ.
+- Aux tours 3, 6, …, 21, ρ reconstruit la lane depuis sa copie haute et la
+  tourne dans la même multiplication, `mul(shr(192, X), REP4 << r)` : 14 gas
+  au lieu de 6 pour le décalage seul, là où la re-réplication séparée en
+  ajoutait 14. Sept tours de ce type est le minimum (trois tours d'écart au
+  plus, le dernier au tour 21 au plus tôt). Le dernier tour re-réplique ses
+  sorties, `mul(shr(192, X), REP4)` : les 25 mots rendus sont valides sur 256
+  bits, l'interface ne change pas.
+- Re-réplication : 4 480 gas par permutation avant, 1 792 maintenant.
+
+### Tours planifiés (`PLAN=1`)
+- Un tour est une suite d'actions (parité d'une colonne, mot θ, b d'une lane,
+  sortie de χ avec son écriture). Chaque action est essayée dans tous les
+  ordres de ses opérandes commutatifs. Un opérande à son dernier usage est
+  consommé là où il est (au sommet, ou juste sous le résultat partiel), sinon
+  monté par un SWAP ; il n'est plus copié puis dépilé. A* sur le contenu de la
+  pile choisit la suite la moins chère, ligne par ligne, quatre plans partiels
+  gardés après chaque ligne.
+- Parités de colonne et mots θ sont entrelacés par le même planificateur.
+- Le générateur met environ deux minutes (trois secondes avant).
+
+### Onze lanes résidentes, sept échangées par un seul SWAP
+- Une lane résidente écrite avant d'être lue (ligne y de χ traitée avant la
+  ligne 2x + 3y, ou même ligne quand la sortie n'utilise pas le b de la lane)
+  est échangée avec sa nouvelle valeur par un SWAP : l'ancienne valeur monte
+  et devient aussitôt le b de sa ligne (mot θ, rotation), gardé sur la pile
+  jusqu'à cette ligne. Coût par tour : un DUP (parité) et un SWAP, 6 gas,
+  contre 11 pour une lane lue puis écrite (DUP, DUP, SWAP, POP) et 18 en
+  mémoire.
+- Lanes 14, 24, 7, 3, 13, 18, 19, 1, 22, 21, 15, de la plus profonde à la
+  moins profonde : sept du premier type (14, 7, 3, 1, 15, 13, 21), quatre du
+  second. Liste trouvée par recherche locale sur le coût planifié
+  (`pythonref/search_keccak_layout.py`).
+- Onze est le maximum : [11 lanes][5 mots θ][sortie] fait 17 mots, la portée
+  de SWAP16. La case de la constante de réplication, qui n'est plus sur la
+  pile, est celle de la onzième lane.
+- Mémoire du helper : 25 mots au lieu de 35. Une lane en mémoire écrite avant
+  d'être lue alterne entre son mot et le mot qu'une lane résidente laisse
+  libre.
+
+### χ à cinq NOT par tour, état jamais complémenté hors des tours
+- Motif de complément {1, 7, 8, 14, 17, 22}, point fixe du tour : un NOT par
+  ligne suffit quand la copie complémentée d'un b est partagée entre ses
+  usages. Recherche exhaustive sur les 2²⁵ motifs avec ce décompte : six points
+  fixes à cinq NOT, dont celui de XKCP ; l'ancien décompte, sans partage,
+  donnait sept NOT au mieux.
+- Le premier tour part de lanes en clair et arrive au motif (8 NOT, dont deux
+  sur des mots θ), le dernier revient aux lanes en clair (10 NOT). Les douze
+  NOT d'entrée et de sortie de l'interface résidente (180 gas avec leurs accès
+  mémoire) disparaissent, et l'éponge garde un état en clair.
+
+### Appel résident
+- Le tour 0 de l'appel résident lit ses lanes dans le calldata : plus de
+  CALLDATACOPY des 800 octets. Les deux autres interfaces entrent par un tour 0
+  qui lit la mémoire et rejoignent le tour 1.
+- Les lanes résidentes sont rangées du sommet vers le fond en fin de
+  permutation (plus de SWAP).
+
+### Contrôles (`pythonref/check_keccak_helper.py`)
+- Mini-EVM : état nul, état tout à un, 25 états à un bit, 40 états aléatoires,
+  sur les deux interfaces de permutation, puis les mêmes avec des bits
+  aléatoires à la place de ceux qu'un décalage de rotation fait entrer ; quatre
+  appels chaînés ; SHAKE256 contre hashlib sur 12 longueurs.
+- `windows` : interprétation abstraite du bytecode des deux interfaces de
+  permutation. Chaque mot est une constante, une lane répliquée valide sur
+  [lo, 256) ou une lane propre de 64 bits ; la copie haute n'est lue que si
+  lo ≤ 192 (190 au plus ici), et les 25 mots rendus sont valides sur 256 bits.
+- `--rounds` : le fichier est la sortie du générateur ; sur le bytecode,
+  chaque tour ne lit que les 25 lanes de son état et rend des lanes de degré 2
+  au plus en leurs bits ; sur 2 000 états aléatoires, l'état après chacun des
+  24 tours est celui de Keccak-f. Deux polynômes de degré 2 au plus qui
+  diffèrent le font sur un quart des points au moins : un tour faux échappe à
+  un état avec probabilité 3/4 au plus.
+- Mutations du bytecode (décalage, AND/OR, NOT, profondeur de DUP, constante
+  de tour, constante de réplication) : toutes détectées, dont une constante de
+  tour altérée dans sa copie basse que seul `windows` refuse.
+
+### Essayé, non retenu
+- Douzième lane résidente : hors de portée de SWAP16 (voir plus haut).
+- Autres ordres des lignes de χ : la recherche locale, arrêtée après 28
+  minutes, en est à 971 gas pour les lignes et les parités avec l'ordre 43210
+  (970 pour 01234) et à 994 avec 20413 (neuf lanes). Les 118 autres ordres
+  n'ont pas été essayés.
+- Faisceau de 8 ou 16 plans : même tour courant à 1 090 gas.
+- Cadence de re-réplication de quatre tours (calcul, non mesuré) : en mêlant
+  `shl(r)` et `shr(64 − r)` l'écart des déplacements de ρ ne descend pas sous
+  54 bits par tour, et lire une copie ailleurs qu'en haut du mot coûte un
+  masque de plus par lane.
+- Sorties valides dans la seule copie haute, premier tour fusionné (calcul) :
+  144 gas de moins par permutation, mais le sampler lit la copie basse ; il
+  faudrait changer `ZKNOX_falcon_core8`.
+- Parité de la colonne du tour suivant accumulée à l'écriture de χ (calcul) :
+  même coût que la relecture.
+
+### Reproduire
+```
+python3 pythonref/gen_keccak_helper.py > test/f1600_zknox.hex
+python3 pythonref/check_keccak_helper.py test/f1600_zknox.hex
+python3 pythonref/check_keccak_helper.py --rounds test/f1600_zknox.hex
+PLAN=0 TOP=0 python3 pythonref/gen_keccak_helper.py     # helper du 2026-10-21, octet pour octet
+```
+
 ## [unreleased] — 2026-10-21 — Falcon-1024 : sampler partagé avec Falcon-512, clé vérifiée dans le noyau, tableaux en calldata, outillage commun aux deux tailles — 857 185 → 845 839
 
 ### Measured
