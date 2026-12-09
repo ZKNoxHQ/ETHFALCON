@@ -403,3 +403,63 @@ sur le vérifieur de référence.
   (REDC de six opcodes, un MUL de twiddle, deux additions, une soustraction),
   et le groupe du sampler à 267 opcodes dont 72 de DUP/SWAP : le reste des
   gains côté Solidity est de l'ordre de 10 %.
+
+## ADR-015 — Helper Keccak-f[1600] : copies valides en haut du mot, tours planifiés
+
+**Contexte**
+Après ADR-010, une permutation coûte 32 829 gas et les permutations font 69 %
+de `ZKNOX_falcon8.verify`. ADR-010 concluait que le tour était au minimum de
+la représentation. Le profil du corps par classe d'opcode (1 351 gas par tour)
+montre quatre postes qui ne sont pas l'arithmétique du tour :
+- la re-réplication, 4 480 gas par permutation : les cinq mots θ à chaque
+  tour, parce que `shr(63, C)` leur fait perdre une copie, et les 25 lanes
+  tous les trois tours ;
+- le trafic des lanes : deux lectures et une écriture par tour, 18 gas pour
+  une lane en mémoire, 11 pour une lane résidente ;
+- les opérandes copiés à leur dernier usage puis dépilés (environ 900 gas) ;
+- le complément des lanes du motif en entrée et en sortie (180 gas).
+
+**Décision**
+1. Les copies valides sont ancrées en haut du mot : un mot est valide sur
+   [lo, 256). ρ et la rotation de θ sont des `shl`, qui montent lo du
+   décalage ; θ ne perd plus qu'un bit. Les mots θ ne sont plus re-répliqués.
+   Aux tours 3, 6, …, 21, ρ reconstruit les lanes depuis leur copie haute et
+   les tourne par une seule multiplication, `mul(shr(192, X), REP4 << r)` ; le
+   dernier tour re-réplique ses sorties.
+2. Le tour n'est plus émis par gabarits. Un planificateur (A* sur le contenu
+   de la pile, actions au grain d'une parité, d'un mot θ, d'un b, d'une
+   sortie) choisit l'ordre des actions et de leurs opérandes, consomme chaque
+   opérande à son dernier usage et garde quatre plans partiels par ligne.
+3. Onze lanes résident sur la pile, le maximum que permet SWAP16 avec les
+   cinq mots θ. Sept sont écrites avant d'être lues et s'échangent avec leur
+   nouvelle valeur par un seul SWAP, l'ancienne devenant aussitôt le b de sa
+   ligne. La liste et l'ordre des lignes viennent d'une recherche locale sur
+   le coût planifié (`pythonref/search_keccak_layout.py`).
+4. χ suit le motif {1, 7, 8, 14, 17, 22}, à cinq NOT par tour avec copie
+   complémentée partagée. Le premier et le dernier tour font la transition
+   avec les lanes en clair : l'état n'est jamais complémenté hors des 24
+   tours.
+5. L'appel résident lit son tour 0 dans le calldata. Les interfaces (800, 801,
+   éponge) et leur sémantique ne changent pas ; seul le code hash lié par
+   `ZKNOX_falcon8` change.
+6. Le contrôle ne repose plus sur les seuls états aléatoires :
+   `check_keccak_helper.py` prouve les fenêtres valides sur le bytecode, et
+   `--rounds` vérifie chaque tour séparément (degré 2 au plus sur le bytecode,
+   état après chaque tour sur 2 000 états).
+
+**Conséquences**
+- 28 227 gas par permutation (−14,0 %), helper de 23 062 octets, code hash
+  `0x3e4c343b…925c2fc0` ; `ZKNOX_falcon8.verify` 447 047 → 405 629.
+- La conclusion d'ADR-010 est corrigée sur un point : la marge était dans le
+  sens des rotations et dans l'ordonnancement, sans changer de représentation.
+- Ce qui reste par tour courant (1 090 gas) : l'arithmétique (76 XOR, 25
+  AND/OR, 5 NOT, 29 décalages, la constante de tour : 495 gas), 91 DUP (273),
+  les 14 lanes en mémoire (249), 21 SWAP et 5 POP (73). La marge restante
+  connue est l'interface à copie haute seule (144 gas, voir VERSION.md), qui
+  touche le sampler.
+- Marge EIP-170 : 1 514 octets. Chaque tour fusionné pèse 25 constantes de 32
+  octets.
+- Le générateur met environ deux minutes. `PLAN=0 TOP=0` régénère le helper
+  d'ADR-010 à l'octet près.
+- Un déploiement de helper par chaîne pour ce code hash, comme à chaque
+  changement du helper.

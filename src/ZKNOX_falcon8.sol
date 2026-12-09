@@ -17,11 +17,11 @@ contract ZKNOX_falcon8 {
     ///         21,622 bytes, fireblocks-labs/evm-ml-dsa-verifier @ cca262b).
     /// @dev    See ZKNOX_falcon_turbo: the binding is by code hash, not address,
     ///         so that what SHAKE256 means here is fixed by this source.
-    /// @dev our Keccak-f[1600] helper (test/f1600_zknox.hex, 21,531 bytes, generated
+    /// @dev our Keccak-f[1600] helper (test/f1600_zknox.hex, 23,062 bytes, generated
     ///      by pythonref/gen_keccak_helper.py): 801 bytes = 25 replicated lanes (+ one
     ///      ignored byte) in, 25 replicated lanes out; 800 bytes = 25 clean lanes in
     ///      and out; any other length = SHAKE256 of the calldata, 136 bytes out
-    bytes32 internal constant F1600_CODEHASH = 0xcb38a39af7cf22dae7ae591c848afbb1f6aa0bf2e80e2d49fc889cdadfcf5e89;
+    bytes32 internal constant F1600_CODEHASH = 0x3e4c343bb4881b86e89b9fa29f276ddb3f74e42efbacecc108ebe2b1925c2fc0;
 
     function F1600_CODEHASH_PUBLIC() external pure returns (bytes32) {
         return F1600_CODEHASH;
