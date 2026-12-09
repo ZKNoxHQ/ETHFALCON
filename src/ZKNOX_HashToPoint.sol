@@ -138,3 +138,67 @@ function hashToPointTETRATION(bytes memory salt, bytes memory msgHash) pure retu
     }
     return hashed;
 }
+
+/// @notice Compact variant of `hashToPointEVM` packing 512 coefficients directly into 32 16-bit-lane words.
+/// @dev Identical sampling order and values to `_ZKNOX_NTT_Compact(hashToPointEVM(salt, msgHash))`.
+function hashToPointEVMCompact(bytes memory salt, bytes memory msgHash) pure returns (uint256[32] memory ch) {
+    bytes32 state = keccak256(abi.encodePacked(salt, msgHash));
+
+    assembly ("memory-safe") {
+        let extendedState := mload(0x40)
+        mstore(0x40, add(extendedState, 64))
+        mstore(extendedState, state)
+        let extendedAddress := add(extendedState, 32)
+        mstore(extendedAddress, 0)
+
+        let counter := 0
+        let i := 0
+        let word := 0
+        for {} lt(i, n) {} {
+            let buffer := keccak256(extendedState, 40)
+            for { let j := 240 } lt(j, 666) { j := sub(j, 16) } {
+                let chunk := and(shr(j, buffer), 0xffff)
+                if lt(chunk, kq) {
+                    let lane := and(i, 15)
+                    word := or(word, shl(shl(4, lane), mod(chunk, q)))
+                    i := add(i, 1)
+                    if eq(lane, 15) {
+                        mstore(add(ch, shl(5, shr(4, sub(i, 1)))), word)
+                        word := 0
+                        if eq(i, 512) { break }
+                    }
+                }
+            }
+
+            counter := add(counter, 6277101735386680763835789423207666416102355444464034512896)
+            mstore(extendedAddress, counter)
+        }
+    }
+}
+
+/// @notice Compact variant of `hashToPointNIST` packing 512 coefficients directly into 32 16-bit-lane words.
+/// @dev Identical sampling order and values to `_ZKNOX_NTT_Compact(hashToPointNIST(salt, msgHash))`.
+function hashToPointNISTCompact(bytes memory salt, bytes memory msgHash) pure returns (uint256[32] memory ch) {
+    uint256 i = 0;
+    uint256 j = 0;
+    CtxShake memory ctx;
+    bytes memory tmp;
+    ctx = shakeUpdate(ctx, abi.encodePacked(salt, msgHash));
+    ctx = shakePad(ctx);
+    (ctx, tmp) = shakeSqueeze(ctx, _RATE);
+
+    unchecked {
+        while (i < n) {
+            if (j == _RATE) {
+                (ctx, tmp) = shakeSqueeze(ctx, _RATE);
+                j = 0;
+            }
+            uint256 dibytes = uint256(uint8(tmp[j + 1])) + (uint256(uint8(tmp[j])) << 8);
+            if (dibytes < kq) {
+                ch[i >> 4] |= (dibytes % q) << ((i & 15) << 4);
+                i++;
+            }
+            j += 2;
+        }
+    }
+}

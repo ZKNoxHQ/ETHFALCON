@@ -103,8 +103,8 @@ make bench
 
 | Function                   | Description               | gas cost | Tests Status |
 |------------------------|---------------------|---------------------|---------------------|
-| ZKNOX_falcon.verify       | NIST       | 3.8M | :white_check_mark:|
-| ZKNOX_ethfalcon.verify       | EVM Friendly      | 1.4 M | :white_check_mark:|
+| ZKNOX_falcon.verify       | NIST       | 2.90M (2.81M ERC-7913) | :white_check_mark:|
+| ZKNOX_ethfalcon.verify       | EVM Friendly      | 0.59M (0.50M ERC-7913) | :white_check_mark:|
 | ZKNOX_ethepervier.recover       | Recover EVM friendly      | 1.6 M | :white_check_mark:|
 
 
