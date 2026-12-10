@@ -10,6 +10,7 @@ import "./ZKNOX_common.sol";
 import {ISigVerifier} from "InterfaceVerifier/IVerifier.sol";
 import "./ZKNOX_falcon_utils.sol";
 import "./ZKNOX_falcon_core.sol";
+import "./ZKNOX_falcon_core_evm.sol";
 import "./ZKNOX_HashToPoint.sol";
 import {SSTORE2} from "sstore2/SSTORE2.sol";
 
@@ -20,6 +21,13 @@ import {SSTORE2} from "sstore2/SSTORE2.sol";
 /// @custom:experimental This library is not audited yet, do not use in production.
 
 contract ZKNOX_ethfalcon is ISigVerifier {
+    /// @notice Address of the deployed 4,039-byte Falcon-512 core runtime.
+    address public immutable falconCoreHelper;
+
+    constructor() {
+        falconCoreHelper = deployFalconCore512();
+    }
+
     function CheckParameters(bytes memory salt, uint256[] memory s2, uint256[] memory ntth)
         internal
         pure
@@ -62,7 +70,7 @@ contract ZKNOX_ethfalcon is ISigVerifier {
         uint256[] memory ntth // public key, compacted representing coefficients over 16 bits
     )
         external
-        pure
+        view
         returns (bool result)
     {
         return _verify(h, salt, s2, ntth);
@@ -99,7 +107,7 @@ contract ZKNOX_ethfalcon is ISigVerifier {
 
     function _verify(bytes memory h, bytes memory salt, uint256[] memory s2, uint256[] memory ntth)
         internal
-        pure
+        view
         returns (bool)
     {
         if (salt.length != SALT_LEN) {
@@ -112,8 +120,8 @@ contract ZKNOX_ethfalcon is ISigVerifier {
             revert("invalid ntth length");
         }
 
-        uint256[] memory hashed = hashToPointEVM(salt, h);
+        uint256[32] memory ch = hashToPointEVMCompact(salt, h);
 
-        return falcon_core(s2, ntth, hashed);
+        return falcon_core_evm(falconCoreHelper, s2, ntth, ch);
     }
 } //end of contract ZKNOX_falcon_compact

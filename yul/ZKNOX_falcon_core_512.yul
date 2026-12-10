@@ -1,0 +1,2088 @@
+// SPDX-License-Identifier: CC0-1.0 OR MIT OR Apache-2.0
+// Copyright (C) 2026 - ZKNOX. Upstream and inherited modifications are MIT-licensed.
+// Extends luclu's credited pq-ratchets PR #177 and its fused ETHFALCON-512 core.
+// Upstream ZKNoxHQ/ETHFALCON commit 5d60fa17f98fc1ca5f1791d9145c5d81a18b6152, src/ZKNOX_falcon_core.sol (MIT).
+// core(uint256[32],uint256[32],uint256[32]), selector 0xce975f03. Each array has 512 packed 16-bit coefficients.
+// The challenge guard reverts before the public-key guard may return false. The verifier requires canonical s2 coefficients modulo 12289 and a total squared norm of at most 34034726.
+// Pass 1 appends eight intermediate words per block. The 512-word transform buffer starts at 0x80. The four words below it are temporary storage.
+// Forward pass 2 and inverse pass 2 share eight seven-root groups. Inverse roots are q minus their reversed forward counterparts. Both directions use exact field residues.
+// Fused pass 3 reads each stack record W in increasing public-key window order k, with logical block i = k XOR 1.
+// Root 0 is a separate literal. W modulo 14699 is the buffer address 0x80 + 2048*(i mod 8) + 32*floor(i/8).
+// Root 5 is W & 0x3fff and root 3 is W >> 150.
+// For each remaining pair (j, p), root j equals W modulo p. The pairs are (1, 11863), (2, 12251), (4, 12239), (6, 12143), (7, 12149), (8, 12073), (9, 12241), (10, 12049), (11, 12263).
+// The Chinese remainder theorem packs these simultaneous congruences into the literal W. The emitted runtime decodes fixed integers.
+// The twelve field values match PR #177’s original PUSH21 order. Forward, pointwise and first inverse layers run in one block.
+// The fused pass stores each public-key window in scratch word zero and extracts its eight coefficients with unaligned MLOAD and SHR.
+// The final GS difference uses the original twiddle 1479 followed by the normalization factor 12265.
+// The stack-frame design extends standalone forward PR #136 and uses the zero-sentinel stream technique from standalone inverse PR #128.
+// The mnemonic listing precedes the complete single-file Yul runtime. Symbolic PUSH destinations refer to the labeled blocks.
+
+// ABI dispatcher and compact challenge/public-key validation
+// 0000  PUSH2 0xc04
+// 0003  CALLDATASIZE
+// 0004  LT
+// 0005  PUSH0
+// 0006  CALLDATALOAD
+// 0007  PUSH1 0xe0
+// 0009  SHR
+// 000a  PUSH4 0xce975f03
+// 000f  XOR
+// 0010  OR
+// 0011  CALLVALUE
+// 0012  OR
+// 0013  PUSH2 @revert (0x0fc3)
+// 0016  JUMPI
+// 0017  PUSH2 0xffff
+// 001a  PUSH0
+// 001b  NOT
+// 001c  DIV
+// 001d  DUP1
+// 001e  PUSH2 0x7fff
+// 0021  MUL
+// 0022  SWAP1
+// 0023  PUSH2 0x4fff
+// 0026  MUL
+// 0027  PUSH0
+// 0028  PUSH0
+// 0029  PUSH2 0x404
+// @swar_loop
+// 002c  JUMPDEST
+// 002d  DUP1
+// 002e  PUSH2 0x400
+// 0031  ADD
+// 0032  CALLDATALOAD
+// 0033  DUP5
+// 0034  DUP7
+// 0035  DUP3
+// 0036  AND
+// 0037  ADD
+// 0038  OR
+// 0039  DUP2
+// 003a  PUSH2 0x420
+// 003d  ADD
+// 003e  CALLDATALOAD
+// 003f  DUP6
+// 0040  DUP8
+// 0041  DUP3
+// 0042  AND
+// 0043  ADD
+// 0044  OR
+// 0045  OR
+// 0046  DUP2
+// 0047  PUSH2 0x440
+// 004a  ADD
+// 004b  CALLDATALOAD
+// 004c  DUP6
+// 004d  DUP8
+// 004e  DUP3
+// 004f  AND
+// 0050  ADD
+// 0051  OR
+// 0052  OR
+// 0053  DUP2
+// 0054  PUSH2 0x460
+// 0057  ADD
+// 0058  CALLDATALOAD
+// 0059  DUP6
+// 005a  DUP8
+// 005b  DUP3
+// 005c  AND
+// 005d  ADD
+// 005e  OR
+// 005f  OR
+// 0060  DUP4
+// 0061  OR
+// 0062  SWAP3
+// 0063  POP
+// 0064  DUP1
+// 0065  CALLDATALOAD
+// 0066  DUP5
+// 0067  DUP7
+// 0068  DUP3
+// 0069  AND
+// 006a  ADD
+// 006b  OR
+// 006c  DUP2
+// 006d  PUSH1 0x20
+// 006f  ADD
+// 0070  CALLDATALOAD
+// 0071  DUP6
+// 0072  DUP8
+// 0073  DUP3
+// 0074  AND
+// 0075  ADD
+// 0076  OR
+// 0077  OR
+// 0078  DUP2
+// 0079  PUSH1 0x40
+// 007b  ADD
+// 007c  CALLDATALOAD
+// 007d  DUP6
+// 007e  DUP8
+// 007f  DUP3
+// 0080  AND
+// 0081  ADD
+// 0082  OR
+// 0083  OR
+// 0084  DUP2
+// 0085  PUSH1 0x60
+// 0087  ADD
+// 0088  CALLDATALOAD
+// 0089  DUP6
+// 008a  DUP8
+// 008b  DUP3
+// 008c  AND
+// 008d  ADD
+// 008e  OR
+// 008f  OR
+// 0090  DUP3
+// 0091  OR
+// 0092  SWAP2
+// 0093  POP
+// 0094  PUSH1 0x80
+// 0096  ADD
+// 0097  DUP1
+// 0098  PUSH2 0x804
+// 009b  GT
+// 009c  PUSH1 @swar_loop (0x002c)
+// 009e  JUMPI
+// 009f  POP
+// 00a0  DUP4
+// 00a1  NOT
+// 00a2  DUP1
+// 00a3  DUP4
+// 00a4  AND
+// 00a5  PUSH2 @revert (0x0fc3)
+// 00a8  JUMPI
+// 00a9  AND
+// 00aa  PUSH2 @ret_false (0x0fbb)
+// 00ad  JUMPI
+
+// Forward pass 1, scalar s2 validity and centered norm
+// 00ae  PUSH1 0x60
+// 00b0  MLOAD
+// 00b1  PUSH0
+// 00b2  PUSH2 0x3001
+// 00b5  PUSH0
+// 00b6  SUB
+// 00b7  PUSH1 0x4
+// @fw_p1
+// 00b9  JUMPDEST
+// 00ba  PUSH2 0x3001
+// 00bd  DUP2
+// 00be  CALLDATALOAD
+// 00bf  PUSH1 0xf0
+// 00c1  SHR
+// 00c2  DUP2
+// 00c3  DUP4
+// 00c4  PUSH1 0x80
+// 00c6  ADD
+// 00c7  CALLDATALOAD
+// 00c8  PUSH1 0xf0
+// 00ca  SHR
+// 00cb  DUP5
+// 00cc  PUSH2 0x180
+// 00cf  ADD
+// 00d0  CALLDATALOAD
+// 00d1  PUSH1 0xf0
+// 00d3  SHR
+// 00d4  DUP6
+// 00d5  PUSH2 0x280
+// 00d8  ADD
+// 00d9  CALLDATALOAD
+// 00da  PUSH1 0xf0
+// 00dc  SHR
+// 00dd  DUP7
+// 00de  PUSH2 0x300
+// 00e1  ADD
+// 00e2  CALLDATALOAD
+// 00e3  PUSH1 0xf0
+// 00e5  SHR
+// 00e6  DUP8
+// 00e7  PUSH2 0x100
+// 00ea  ADD
+// 00eb  CALLDATALOAD
+// 00ec  PUSH1 0xf0
+// 00ee  SHR
+// 00ef  DUP9
+// 00f0  PUSH2 0x380
+// 00f3  ADD
+// 00f4  CALLDATALOAD
+// 00f5  PUSH1 0xf0
+// 00f7  SHR
+// 00f8  DUP7
+// 00f9  DUP1
+// 00fa  DUP12
+// 00fb  PUSH2 0x200
+// 00fe  ADD
+// 00ff  CALLDATALOAD
+// 0100  PUSH1 0xf0
+// 0102  SHR
+// 0103  SWAP15
+// 0104  DUP11
+// 0105  DUP3
+// 0106  GT
+// 0107  ISZERO
+// 0108  OR
+// 0109  DUP9
+// 010a  DUP3
+// 010b  GT
+// 010c  ISZERO
+// 010d  OR
+// 010e  DUP8
+// 010f  DUP3
+// 0110  GT
+// 0111  ISZERO
+// 0112  OR
+// 0113  DUP5
+// 0114  DUP3
+// 0115  GT
+// 0116  ISZERO
+// 0117  OR
+// 0118  DUP4
+// 0119  DUP3
+// 011a  GT
+// 011b  ISZERO
+// 011c  OR
+// 011d  DUP6
+// 011e  DUP3
+// 011f  GT
+// 0120  ISZERO
+// 0121  OR
+// 0122  DUP7
+// 0123  DUP3
+// 0124  GT
+// 0125  ISZERO
+// 0126  OR
+// 0127  DUP16
+// 0128  DUP3
+// 0129  GT
+// 012a  ISZERO
+// 012b  OR
+// 012c  SWAP15
+// 012d  SWAP14
+// 012e  DUP15
+// 012f  PUSH2 0x1800
+// 0132  DUP2
+// 0133  GT
+// 0134  DUP16
+// 0135  MUL
+// 0136  ADD
+// 0137  DUP1
+// 0138  MUL
+// 0139  DUP15
+// 013a  PUSH2 0x1800
+// 013d  DUP14
+// 013e  GT
+// 013f  MUL
+// 0140  DUP13
+// 0141  ADD
+// 0142  DUP1
+// 0143  MUL
+// 0144  DUP16
+// 0145  PUSH2 0x1800
+// 0148  DUP13
+// 0149  GT
+// 014a  MUL
+// 014b  DUP12
+// 014c  ADD
+// 014d  DUP1
+// 014e  MUL
+// 014f  ADD
+// 0150  DUP16
+// 0151  PUSH2 0x1800
+// 0154  DUP12
+// 0155  GT
+// 0156  MUL
+// 0157  DUP11
+// 0158  ADD
+// 0159  DUP1
+// 015a  MUL
+// 015b  ADD
+// 015c  DUP16
+// 015d  PUSH2 0x1800
+// 0160  DUP9
+// 0161  GT
+// 0162  MUL
+// 0163  DUP8
+// 0164  ADD
+// 0165  DUP1
+// 0166  MUL
+// 0167  ADD
+// 0168  DUP16
+// 0169  PUSH2 0x1800
+// 016c  DUP8
+// 016d  GT
+// 016e  MUL
+// 016f  DUP7
+// 0170  ADD
+// 0171  DUP1
+// 0172  MUL
+// 0173  ADD
+// 0174  DUP16
+// 0175  PUSH2 0x1800
+// 0178  DUP10
+// 0179  GT
+// 017a  MUL
+// 017b  DUP9
+// 017c  ADD
+// 017d  DUP1
+// 017e  MUL
+// 017f  ADD
+// 0180  DUP16
+// 0181  PUSH2 0x1800
+// 0184  DUP11
+// 0185  GT
+// 0186  MUL
+// 0187  DUP10
+// 0188  ADD
+// 0189  DUP1
+// 018a  MUL
+// 018b  ADD
+// 018c  ADD
+// 018d  ADD
+// 018e  SWAP14
+// 018f  PUSH2 0x2a3a
+// 0192  MULMOD
+// 0193  DUP2
+// 0194  DUP11
+// 0195  DUP3
+// 0196  DUP3
+// 0197  SUB
+// 0198  ADDMOD
+// 0199  SWAP10
+// 019a  ADDMOD
+// 019b  DUP8
+// 019c  DUP1
+// 019d  DUP1
+// 019e  PUSH2 0x2a3a
+// 01a1  DUP2
+// 01a2  SWAP9
+// 01a3  MULMOD
+// 01a4  DUP2
+// 01a5  DUP11
+// 01a6  DUP3
+// 01a7  DUP3
+// 01a8  SUB
+// 01a9  ADDMOD
+// 01aa  SWAP10
+// 01ab  ADDMOD
+// 01ac  DUP2
+// 01ad  DUP1
+// 01ae  DUP1
+// 01af  DUP1
+// 01b0  DUP1
+// 01b1  PUSH2 0x2a3a
+// 01b4  DUP2
+// 01b5  SWAP12
+// 01b6  MULMOD
+// 01b7  DUP2
+// 01b8  DUP11
+// 01b9  DUP3
+// 01ba  DUP3
+// 01bb  SUB
+// 01bc  ADDMOD
+// 01bd  SWAP10
+// 01be  ADDMOD
+// 01bf  PUSH2 0x1be7
+// 01c2  MULMOD
+// 01c3  DUP2
+// 01c4  DUP2
+// 01c5  DUP2
+// 01c6  SUB
+// 01c7  DUP8
+// 01c8  ADDMOD
+// 01c9  SWAP6
+// 01ca  ADDMOD
+// 01cb  DUP2
+// 01cc  DUP1
+// 01cd  DUP1
+// 01ce  DUP1
+// 01cf  DUP1
+// 01d0  PUSH2 0x2a3a
+// 01d3  DUP2
+// 01d4  SWAP12
+// 01d5  MULMOD
+// 01d6  DUP2
+// 01d7  DUP16
+// 01d8  DUP3
+// 01d9  DUP3
+// 01da  SUB
+// 01db  ADDMOD
+// 01dc  SWAP15
+// 01dd  ADDMOD
+// 01de  PUSH2 0x1be7
+// 01e1  MULMOD
+// 01e2  DUP2
+// 01e3  DUP2
+// 01e4  DUP2
+// 01e5  SUB
+// 01e6  DUP8
+// 01e7  ADDMOD
+// 01e8  SWAP6
+// 01e9  ADDMOD
+// 01ea  PUSH2 0x2ae8
+// 01ed  MULMOD
+// 01ee  DUP3
+// 01ef  DUP2
+// 01f0  DUP4
+// 01f1  ADDMOD
+// 01f2  MSIZE
+// 01f3  MSTORE
+// 01f4  DUP3
+// 01f5  SUB
+// 01f6  ADDMOD
+// 01f7  MSIZE
+// 01f8  MSTORE
+// 01f9  PUSH2 0x2d2
+// 01fc  MULMOD
+// 01fd  DUP3
+// 01fe  DUP2
+// 01ff  DUP4
+// 0200  ADDMOD
+// 0201  MSIZE
+// 0202  MSTORE
+// 0203  DUP3
+// 0204  SUB
+// 0205  ADDMOD
+// 0206  MSIZE
+// 0207  MSTORE
+// 0208  PUSH2 0xfcb
+// 020b  MULMOD
+// 020c  DUP2
+// 020d  DUP2
+// 020e  DUP2
+// 020f  SUB
+// 0210  DUP8
+// 0211  ADDMOD
+// 0212  SWAP6
+// 0213  ADDMOD
+// 0214  DUP4
+// 0215  DUP1
+// 0216  DUP1
+// 0217  PUSH2 0xfcb
+// 021a  DUP2
+// 021b  SWAP6
+// 021c  MULMOD
+// 021d  DUP2
+// 021e  DUP2
+// 021f  DUP2
+// 0220  SUB
+// 0221  DUP8
+// 0222  ADDMOD
+// 0223  SWAP6
+// 0224  ADDMOD
+// 0225  PUSH2 0x1668
+// 0228  MULMOD
+// 0229  DUP3
+// 022a  DUP2
+// 022b  DUP4
+// 022c  ADDMOD
+// 022d  MSIZE
+// 022e  MSTORE
+// 022f  DUP3
+// 0230  SUB
+// 0231  ADDMOD
+// 0232  MSIZE
+// 0233  MSTORE
+// 0234  PUSH2 0x1fdb
+// 0237  MULMOD
+// 0238  DUP3
+// 0239  DUP2
+// 023a  DUP4
+// 023b  ADDMOD
+// 023c  MSIZE
+// 023d  MSTORE
+// 023e  DUP3
+// 023f  SUB
+// 0240  ADDMOD
+// 0241  MSIZE
+// 0242  MSTORE
+// 0243  PUSH1 0x2
+// 0245  ADD
+// 0246  MSIZE
+// 0247  PUSH2 0x4080
+// 024a  GT
+// 024b  PUSH1 @fw_p1 (0x00b9)
+// 024d  JUMPI
+// 024e  POP
+
+// Shared middle-pass root groups and forward pass 2
+// 024f  PUSH0
+// 0250  PUSH2 @fw_p2_outer (0x0315)
+// 0253  PUSH0
+// 0254  MSTORE
+// @shared_p2_roots
+// 0255  JUMPDEST
+// 0256  PUSH2 0x160
+// 0259  PUSH2 0x28c4
+// 025c  PUSH2 0x547
+// 025f  PUSH2 0x1dfe
+// 0262  PUSH2 0x2d2b
+// 0265  PUSH2 0x2f75
+// 0268  PUSH2 0x1c8f
+// 026b  PUSH2 0x16e4
+// 026e  PUSH2 0x140
+// 0271  PUSH2 0x1f62
+// 0274  PUSH2 0x1970
+// 0277  PUSH2 0x299e
+// 027a  PUSH2 0x2531
+// 027d  PUSH2 0x2b68
+// 0280  PUSH2 0x2301
+// 0283  PUSH2 0xc7b
+// 0286  PUSH2 0x120
+// 0289  PUSH2 0x1ce1
+// 028c  PUSH2 0x16c4
+// 028f  PUSH2 0x2416
+// 0292  PUSH2 0x93e
+// 0295  PUSH2 0x246e
+// 0298  PUSH2 0x139f
+// 029b  PUSH2 0x4bc
+// 029e  PUSH2 0x100
+// 02a1  PUSH2 0x2fb0
+// 02a4  PUSH2 0x1e12
+// 02a7  PUSH2 0x1f21
+// 02aa  PUSH2 0x2c19
+// 02ad  PUSH2 0xc13
+// 02b0  PUSH2 0x1660
+// 02b3  PUSH2 0x2993
+// 02b6  PUSH1 0xe0
+// 02b8  PUSH2 0x2220
+// 02bb  PUSH2 0x2549
+// 02be  PUSH2 0x2bdb
+// 02c1  PUSH2 0x270b
+// 02c4  PUSH2 0x12c5
+// 02c7  PUSH2 0x2443
+// 02ca  PUSH2 0xe25
+// 02cd  PUSH1 0xc0
+// 02cf  PUSH2 0x2546
+// 02d2  PUSH2 0x2462
+// 02d5  PUSH2 0x23c2
+// 02d8  PUSH2 0xe80
+// 02db  PUSH2 0x12ee
+// 02de  PUSH2 0x2dce
+// 02e1  PUSH2 0x2610
+// 02e4  PUSH1 0xa0
+// 02e6  PUSH2 0xbc6
+// 02e9  PUSH2 0x2c4c
+// 02ec  PUSH2 0x13de
+// 02ef  PUSH2 0x2ad3
+// 02f2  PUSH2 0x2380
+// 02f5  PUSH2 0x25c0
+// 02f8  PUSH2 0x2251
+// 02fb  PUSH1 0x80
+// 02fd  PUSH2 0x2b6f
+// 0300  PUSH2 0xa4f
+// 0303  PUSH2 0x2c46
+// 0306  PUSH2 0x2ceb
+// 0309  PUSH2 0x90f
+// 030c  PUSH2 0x1d2c
+// 030f  PUSH2 0xdd6
+// 0312  PUSH0
+// 0313  MLOAD
+// 0314  JUMP
+// @fw_p2_outer
+// 0315  JUMPDEST
+// 0316  PUSH2 0x3001
+// 0319  SWAP8
+// @fw_p2_inner
+// 031a  JUMPDEST
+// 031b  DUP1
+// 031c  PUSH2 0x800
+// 031f  ADD
+// 0320  MLOAD
+// 0321  DUP2
+// 0322  MLOAD
+// 0323  DUP3
+// 0324  PUSH2 0x1000
+// 0327  ADD
+// 0328  MLOAD
+// 0329  DUP4
+// 032a  PUSH2 0x1800
+// 032d  ADD
+// 032e  MLOAD
+// 032f  DUP13
+// 0330  DUP1
+// 0331  DUP1
+// 0332  DUP9
+// 0333  DUP9
+// 0334  PUSH2 0x2800
+// 0337  ADD
+// 0338  MLOAD
+// 0339  MULMOD
+// 033a  DUP2
+// 033b  DUP2
+// 033c  DUP2
+// 033d  SUB
+// 033e  DUP9
+// 033f  ADDMOD
+// 0340  SWAP7
+// 0341  ADDMOD
+// 0342  DUP2
+// 0343  DUP1
+// 0344  DUP1
+// 0345  DUP11
+// 0346  DUP11
+// 0347  PUSH2 0x2000
+// 034a  ADD
+// 034b  MLOAD
+// 034c  MULMOD
+// 034d  DUP2
+// 034e  DUP2
+// 034f  DUP2
+// 0350  SUB
+// 0351  DUP10
+// 0352  ADDMOD
+// 0353  SWAP8
+// 0354  ADDMOD
+// 0355  DUP2
+// 0356  DUP1
+// 0357  DUP1
+// 0358  DUP1
+// 0359  DUP1
+// 035a  DUP15
+// 035b  DUP15
+// 035c  PUSH2 0x3800
+// 035f  ADD
+// 0360  MLOAD
+// 0361  MULMOD
+// 0362  DUP2
+// 0363  DUP2
+// 0364  DUP2
+// 0365  SUB
+// 0366  DUP12
+// 0367  ADDMOD
+// 0368  SWAP10
+// 0369  ADDMOD
+// 036a  DUP15
+// 036b  MULMOD
+// 036c  DUP2
+// 036d  DUP2
+// 036e  DUP2
+// 036f  SUB
+// 0370  DUP8
+// 0371  ADDMOD
+// 0372  SWAP6
+// 0373  ADDMOD
+// 0374  DUP2
+// 0375  DUP1
+// 0376  DUP1
+// 0377  DUP1
+// 0378  DUP16
+// 0379  DUP16
+// 037a  PUSH2 0x3000
+// 037d  ADD
+// 037e  MLOAD
+// 037f  MULMOD
+// 0380  DUP2
+// 0381  DUP2
+// 0382  DUP2
+// 0383  SUB
+// 0384  DUP14
+// 0385  ADDMOD
+// 0386  SWAP12
+// 0387  ADDMOD
+// 0388  DUP16
+// 0389  MULMOD
+// 038a  DUP2
+// 038b  DUP2
+// 038c  DUP2
+// 038d  SUB
+// 038e  DUP7
+// 038f  ADDMOD
+// 0390  SWAP5
+// 0391  ADDMOD
+// 0392  DUP3
+// 0393  SWAP1
+// 0394  DUP16
+// 0395  MULMOD
+// 0396  DUP3
+// 0397  DUP2
+// 0398  DUP4
+// 0399  ADDMOD
+// 039a  DUP13
+// 039b  MSTORE
+// 039c  DUP3
+// 039d  SUB
+// 039e  ADDMOD
+// 039f  DUP10
+// 03a0  PUSH2 0x800
+// 03a3  ADD
+// 03a4  MSTORE
+// 03a5  DUP16
+// 03a6  MULMOD
+// 03a7  DUP3
+// 03a8  DUP2
+// 03a9  DUP4
+// 03aa  ADDMOD
+// 03ab  DUP9
+// 03ac  PUSH2 0x1000
+// 03af  ADD
+// 03b0  MSTORE
+// 03b1  DUP3
+// 03b2  SUB
+// 03b3  ADDMOD
+// 03b4  DUP6
+// 03b5  PUSH2 0x1800
+// 03b8  ADD
+// 03b9  MSTORE
+// 03ba  DUP13
+// 03bb  DUP1
+// 03bc  DUP1
+// 03bd  SWAP3
+// 03be  DUP14
+// 03bf  MULMOD
+// 03c0  DUP2
+// 03c1  DUP2
+// 03c2  DUP2
+// 03c3  SUB
+// 03c4  DUP8
+// 03c5  ADDMOD
+// 03c6  SWAP6
+// 03c7  ADDMOD
+// 03c8  DUP2
+// 03c9  DUP1
+// 03ca  DUP1
+// 03cb  DUP1
+// 03cc  SWAP6
+// 03cd  DUP16
+// 03ce  MULMOD
+// 03cf  DUP2
+// 03d0  DUP2
+// 03d1  DUP2
+// 03d2  SUB
+// 03d3  DUP9
+// 03d4  ADDMOD
+// 03d5  SWAP7
+// 03d6  ADDMOD
+// 03d7  DUP13
+// 03d8  MULMOD
+// 03d9  DUP3
+// 03da  DUP2
+// 03db  DUP4
+// 03dc  ADDMOD
+// 03dd  DUP8
+// 03de  PUSH2 0x2000
+// 03e1  ADD
+// 03e2  MSTORE
+// 03e3  DUP3
+// 03e4  SUB
+// 03e5  ADDMOD
+// 03e6  DUP5
+// 03e7  PUSH2 0x2800
+// 03ea  ADD
+// 03eb  MSTORE
+// 03ec  SWAP1
+// 03ed  DUP8
+// 03ee  MULMOD
+// 03ef  DUP11
+// 03f0  DUP2
+// 03f1  DUP4
+// 03f2  ADDMOD
+// 03f3  DUP4
+// 03f4  PUSH2 0x3000
+// 03f7  ADD
+// 03f8  MSTORE
+// 03f9  DUP11
+// 03fa  SUB
+// 03fb  DUP11
+// 03fc  SWAP2
+// 03fd  ADDMOD
+// 03fe  DUP2
+// 03ff  PUSH2 0x3800
+// 0402  ADD
+// 0403  MSTORE
+// 0404  PUSH2 0x100
+// 0407  ADD
+// 0408  DUP1
+// 0409  PUSH2 0x880
+// 040c  GT
+// 040d  PUSH2 @fw_p2_inner (0x031a)
+// 0410  JUMPI
+// 0411  POP
+// 0412  POP
+// 0413  POP
+// 0414  POP
+// 0415  POP
+// 0416  POP
+// 0417  POP
+// 0418  POP
+// 0419  POP
+// 041a  DUP1
+// 041b  PUSH2 @fw_p2_outer (0x0315)
+// 041e  JUMPI
+
+// Fused forward pass 3, pointwise product and inverse pass 1
+// 041f  PUSH21 0x818c32b545d32d16ab2fbe33db0f10bce45eac782
+// 0435  PUSH2 0xf91
+// 0438  PUSH21 0x6b1b03c3fcb8944f6d8371bc10860c449139c2b1b
+// 044e  PUSH2 0xdcb
+// 0451  PUSH21 0x5518f4ab2d74f31f9aa034d835c6b735898fcd7cd
+// 0467  PUSH2 0x1a4a
+// 046a  PUSH21 0x81b73f22b06aaeaa12ae0e8f4bfd9189d027c2e83
+// 0480  PUSH2 0x277f
+// 0483  PUSH21 0x646e7cb7a60dd3493600a3b8b994f77c1278061c6
+// 0499  PUSH2 0x2449
+// 049c  PUSH21 0x60214834aed0e9f21bd6356f01e81c526d3e3e941
+// 04b2  PUSH2 0xbc8
+// 04b5  PUSH21 0x37b551d1e64ccd1828b679320952b1bb60c1887c3
+// 04cb  PUSH2 0x26a2
+// 04ce  PUSH21 0x515bcb2d69c0397d4b3390a77d1f97e5d139fafc9
+// 04e4  PUSH2 0x1bba
+// 04e7  PUSH21 0x9b65a8d111a486b458330f9f0c9110475dd229a3b
+// 04fd  PUSH2 0x2b80
+// 0500  PUSH21 0xafc1ad458a5403c377e771bd62e227d8906ed2c07
+// 0516  PUSH2 0x2738
+// 0519  PUSH21 0x8d0dcf292864876268c758fd27fee1a3ad0c82df7
+// 052f  PUSH2 0x65e
+// 0532  PUSH21 0x4cd190cb42c76807256085080065a0eb123d754c3
+// 0548  PUSH2 0x151f
+// 054b  PUSH21 0x845e56bfe84f71db9875b0f908b409736524ca586
+// 0561  PUSH2 0x26bf
+// 0564  PUSH21 0x55178ac8eb8309b093f22f482e4950c3fa9da2be7
+// 057a  PUSH2 0x14d4
+// 057d  PUSH21 0x7531189f57b7db0c76e5df72864412802670c528d
+// 0593  PUSH2 0x2352
+// 0596  PUSH21 0x6ac6d093845120ca2d0770a01191bc71251a1a134
+// 05ac  PUSH2 0x2077
+// 05af  PUSH21 0x804690f3a3eae7e41516c4c2d20972b9527de17b4
+// 05c5  PUSH2 0x144b
+// 05c8  PUSH21 0x32fd9880e093a64907eb816c84a221c0d2a465df1
+// 05de  PUSH2 0x1ce2
+// 05e1  PUSH21 0x689eb253cd6470b6e1b727bf120ac185deebdd6fe
+// 05f7  PUSH2 0x1c4f
+// 05fa  PUSH20 0x7e104462143b35d3629c133b2464a726c29fada4
+// 060f  PUSH2 0xfd5
+// 0612  PUSH21 0x674145103e46146907ac88a7f3d83f9bf8aeaabb0
+// 0628  PUSH2 0x24e2
+// 062b  PUSH21 0x35bb6f93c32c3cfc24e11c4648cffe71d8d575074
+// 0641  PUSH2 0x87e
+// 0644  PUSH21 0xbc4037c12acfb079fa7f2aa22d74e95c76775ac16
+// 065a  PUSH2 0xd24
+// 065d  PUSH21 0x71c18dbc822f6bca24aa49fa9b166bf692c975889
+// 0673  PUSH2 0xfd9
+// 0676  PUSH21 0xb949ed73a178a347ed01d3394e3b8aa6ce1e49712
+// 068c  PUSH2 0x2a6f
+// 068f  PUSH21 0x93a941445a7745bd77135d566602488789999a7b2
+// 06a5  PUSH2 0x67f
+// 06a8  PUSH21 0x643dd80294d895e8467496a2813f7c930882662f9
+// 06be  PUSH2 0xe34
+// 06c1  PUSH21 0x94cc11fe26375a1b624e1e670e7ea898d11ca4c66
+// 06d7  PUSH2 0x14ab
+// 06da  PUSH21 0x496a47966ada1096cd7e676c37779bfbce8bd628c
+// 06f0  PUSH2 0x2f61
+// 06f3  PUSH21 0x14a7826a2cdd30e16115e427f53568e59ac79e800
+// 0709  PUSH2 0x2ffe
+// 070c  PUSH21 0x92663de20c63ede19a9183a0db5572c367a1f63ca
+// 0722  PUSH2 0x876
+// 0725  PUSH20 0xfcae67b23e89b36d24b0791587f6a367aaa88313
+// 073a  PUSH2 0x2f90
+// 073d  PUSH21 0xa4bb909d21b2d8f60ac8e75db42ad859b17729a93
+// 0753  PUSH2 0x1f10
+// 0756  PUSH21 0x6389649cdfe85ce6e084f5b87cf0a48216db0db78
+// 076c  PUSH2 0x562
+// 076f  PUSH20 0xaad993eb6afd29dd0c413475d442dcc8d00a6fc1
+// 0784  PUSH2 0x1ed
+// 0787  PUSH21 0x5a58acde79dbce73ce46594fc46910b5ef9fde63a
+// 079d  PUSH2 0x1abd
+// 07a0  PUSH20 0xb14f10993b4fdf86b742cd78653dbe61276b8527
+// 07b5  PUSH2 0x490
+// 07b8  PUSH21 0x883eee0cacad435072f597a53a463f711265aacbe
+// 07ce  PUSH2 0x2b4a
+// 07d1  PUSH21 0xaf7df79350ce1b32dad81e14139ceea369a2841b9
+// 07e7  PUSH2 0x2bd8
+// 07ea  PUSH21 0x438977d473c2cb8ab8c0e3c48077f04babc4ac81e
+// 0800  PUSH2 0x2e6d
+// 0803  PUSH21 0x9819060cf36813dc35d251cb2f75feb03c98cab51
+// 0819  PUSH2 0x25fb
+// 081c  PUSH21 0x3dd0adb284695bfb74966dee09f5f6a6b35fb54b1
+// 0832  PUSH2 0x186a
+// 0835  PUSH21 0x43298e7a0b442dfd0f87e6c788c5ecda83dc6ca84
+// 084b  PUSH2 0x267c
+// 084e  PUSH21 0x703e8247e04f68bee4df9dd25b24561400e08c63a
+// 0864  PUSH2 0x1786
+// 0867  PUSH21 0xaa17cfe8cd788c1cc99e035e480bc082794182c4d
+// 087d  PUSH2 0x1c91
+// 0880  PUSH21 0x121c02e6254d7f166c647decdf59614602b1a2030
+// 0896  PUSH2 0x213d
+// 0899  PUSH21 0x5f4e135c84884a42d6f601ac8d5df212114df028c
+// 08af  PUSH2 0x3ea
+// 08b2  PUSH21 0x3fb669804d52935a75730a1b26baa9f73c5a9a49a
+// 08c8  PUSH2 0x13e0
+// 08cb  PUSH20 0x6886a9d20e9c1583d1c11ddb49ba9c1712a7ae3c
+// 08e0  PUSH2 0x258b
+// 08e3  PUSH21 0x756eee9e40487bd2099ce3de54932ef30ab5b050d
+// 08f9  PUSH2 0x139b
+// 08fc  PUSH21 0x8203314898f796558bbaf7628175627e00b91409c
+// 0912  PUSH2 0x601
+// 0915  PUSH21 0x5bd1b009148c6e4e5ce4dc57bec9d3581845b54d5
+// 092b  PUSH2 0x126a
+// 092e  PUSH20 0x902fced96626eae372837c520e27818608fc6672
+// 0943  PUSH1 0x1b
+// 0945  PUSH21 0x9ffa0c0aa2e4c2e8d406924fd7a21e184ec6d28f4
+// 095b  PUSH2 0x214e
+// 095e  PUSH21 0x404e13d0c5c97911e2b5806a6a5bd2e622e8068ce
+// 0974  PUSH2 0x3f9
+// 0977  PUSH20 0x36bdb39948ac5ecc4bf7ea555e19abf47d92e238
+// 098c  PUSH2 0x660
+// 098f  PUSH21 0x855237b8f948a6dfb5ad65e288cc385845bb58b6d
+// 09a5  PUSH2 0x1394
+// 09a8  PUSH21 0xb95c349cfb6851a167dcd3880d0cc10d9af679292
+// 09be  PUSH2 0xb2b
+// 09c1  PUSH21 0x64546c4ad1bda2f021fcc5e78f5c2c51d42184a5f
+// 09d7  PUSH2 0x162
+// 09da  PUSH21 0x1a759fd27f62ab505d506b1cdd46890e78b6f42d3
+// 09f0  PUSH2 0x24a1
+// 09f3  PUSH20 0x57bc40b2a82b9bd269b4f289dc2d431481b65507
+// 0a08  PUSH2 0x186
+// 0a0b  PUSH21 0x9fe168c9330880d71c7c021df5783cd75957fd18d
+// 0a21  PUSH2 0x2108
+// 0a24  PUSH21 0x13bc14f5ba90a296932ae0fc47359b7f1de8e05cb
+// 0a3a  PUSH2 0x961
+// 0a3d  PUSH21 0xa8c0625ff184cab736f725d3a58e633ed087258cb
+// 0a53  PUSH2 0x1c14
+// 0a56  PUSH2 0x404
+// @p3_inner
+// 0a59  JUMPDEST
+// 0a5a  SWAP2
+// 0a5b  PUSH2 0x396b
+// 0a5e  DUP2
+// 0a5f  MOD
+// 0a60  SWAP2
+// 0a61  PUSH2 0x3001
+// 0a64  DUP2
+// 0a65  DUP1
+// 0a66  MULMOD
+// 0a67  DUP4
+// 0a68  PUSH2 0x700
+// 0a6b  ADD
+// 0a6c  MLOAD
+// 0a6d  DUP5
+// 0a6e  PUSH2 0x600
+// 0a71  ADD
+// 0a72  MLOAD
+// 0a73  DUP6
+// 0a74  PUSH2 0x400
+// 0a77  ADD
+// 0a78  MLOAD
+// 0a79  DUP7
+// 0a7a  PUSH2 0x500
+// 0a7d  ADD
+// 0a7e  MLOAD
+// 0a7f  PUSH2 0x3001
+// 0a82  DUP1
+// 0a83  DUP10
+// 0a84  PUSH2 0x300
+// 0a87  ADD
+// 0a88  MLOAD
+// 0a89  DUP8
+// 0a8a  MULMOD
+// 0a8b  DUP2
+// 0a8c  DUP2
+// 0a8d  DUP2
+// 0a8e  SUB
+// 0a8f  DUP8
+// 0a90  ADDMOD
+// 0a91  SWAP6
+// 0a92  ADDMOD
+// 0a93  PUSH2 0x3001
+// 0a96  DUP1
+// 0a97  DUP11
+// 0a98  PUSH2 0x200
+// 0a9b  ADD
+// 0a9c  MLOAD
+// 0a9d  DUP9
+// 0a9e  MULMOD
+// 0a9f  DUP2
+// 0aa0  DUP2
+// 0aa1  DUP2
+// 0aa2  SUB
+// 0aa3  DUP8
+// 0aa4  ADDMOD
+// 0aa5  SWAP6
+// 0aa6  ADDMOD
+// 0aa7  PUSH2 0x3001
+// 0aaa  DUP1
+// 0aab  DUP1
+// 0aac  DUP1
+// 0aad  DUP14
+// 0aae  PUSH2 0x100
+// 0ab1  ADD
+// 0ab2  MLOAD
+// 0ab3  DUP12
+// 0ab4  MULMOD
+// 0ab5  DUP2
+// 0ab6  DUP2
+// 0ab7  DUP2
+// 0ab8  SUB
+// 0ab9  DUP9
+// 0aba  ADDMOD
+// 0abb  SWAP7
+// 0abc  ADDMOD
+// 0abd  DUP11
+// 0abe  MULMOD
+// 0abf  DUP2
+// 0ac0  DUP2
+// 0ac1  DUP2
+// 0ac2  SUB
+// 0ac3  DUP6
+// 0ac4  ADDMOD
+// 0ac5  SWAP4
+// 0ac6  ADDMOD
+// 0ac7  PUSH2 0x3001
+// 0aca  DUP1
+// 0acb  DUP1
+// 0acc  DUP1
+// 0acd  DUP1
+// 0ace  DUP16
+// 0acf  MLOAD
+// 0ad0  DUP14
+// 0ad1  MULMOD
+// 0ad2  DUP2
+// 0ad3  DUP2
+// 0ad4  DUP2
+// 0ad5  SUB
+// 0ad6  DUP12
+// 0ad7  ADDMOD
+// 0ad8  SWAP10
+// 0ad9  ADDMOD
+// 0ada  DUP16
+// 0adb  CALLDATALOAD
+// 0adc  PUSH0
+// 0add  MSTORE
+// 0ade  DUP13
+// 0adf  MULMOD
+// 0ae0  DUP2
+// 0ae1  DUP2
+// 0ae2  DUP2
+// 0ae3  SUB
+// 0ae4  DUP7
+// 0ae5  ADDMOD
+// 0ae6  SWAP5
+// 0ae7  ADDMOD
+// 0ae8  PUSH2 0x2f11
+// 0aeb  DUP13
+// 0aec  MOD
+// 0aed  SWAP11
+// 0aee  POP
+// 0aef  DUP2
+// 0af0  DUP1
+// 0af1  DUP1
+// 0af2  SWAP3
+// 0af3  PUSH2 0x2fdb
+// 0af6  DUP16
+// 0af7  MOD
+// 0af8  MULMOD
+// 0af9  DUP2
+// 0afa  DUP1
+// 0afb  DUP3
+// 0afc  DUP2
+// 0afd  SUB
+// 0afe  DUP8
+// 0aff  ADDMOD
+// 0b00  PUSH1 0xc
+// 0b02  MLOAD
+// 0b03  PUSH1 0xf0
+// 0b05  SHR
+// 0b06  MULMOD
+// 0b07  SWAP5
+// 0b08  ADDMOD
+// 0b09  PUSH1 0xe
+// 0b0b  MLOAD
+// 0b0c  PUSH1 0xf0
+// 0b0e  SHR
+// 0b0f  MULMOD
+// 0b10  DUP2
+// 0b11  PUSH2 0x2f6f
+// 0b14  DUP14
+// 0b15  MOD
+// 0b16  DUP2
+// 0b17  DUP6
+// 0b18  DUP2
+// 0b19  SUB
+// 0b1a  DUP5
+// 0b1b  ADDMOD
+// 0b1c  MULMOD
+// 0b1d  SWAP3
+// 0b1e  ADDMOD
+// 0b1f  SWAP2
+// 0b20  PUSH2 0x3001
+// 0b23  DUP1
+// 0b24  DUP1
+// 0b25  DUP1
+// 0b26  DUP1
+// 0b27  SWAP5
+// 0b28  DUP16
+// 0b29  PUSH1 0x96
+// 0b2b  SHR
+// 0b2c  MULMOD
+// 0b2d  DUP2
+// 0b2e  DUP1
+// 0b2f  DUP3
+// 0b30  DUP2
+// 0b31  SUB
+// 0b32  DUP11
+// 0b33  ADDMOD
+// 0b34  PUSH1 0x8
+// 0b36  MLOAD
+// 0b37  PUSH1 0xf0
+// 0b39  SHR
+// 0b3a  MULMOD
+// 0b3b  SWAP8
+// 0b3c  ADDMOD
+// 0b3d  PUSH1 0xa
+// 0b3f  MLOAD
+// 0b40  PUSH1 0xf0
+// 0b42  SHR
+// 0b43  MULMOD
+// 0b44  DUP2
+// 0b45  PUSH2 0x2f75
+// 0b48  DUP15
+// 0b49  MOD
+// 0b4a  DUP2
+// 0b4b  DUP9
+// 0b4c  DUP2
+// 0b4d  SUB
+// 0b4e  DUP5
+// 0b4f  ADDMOD
+// 0b50  MULMOD
+// 0b51  SWAP6
+// 0b52  ADDMOD
+// 0b53  DUP2
+// 0b54  DUP12
+// 0b55  DUP2
+// 0b56  DUP4
+// 0b57  DUP2
+// 0b58  SUB
+// 0b59  DUP8
+// 0b5a  ADDMOD
+// 0b5b  MULMOD
+// 0b5c  SWAP4
+// 0b5d  ADDMOD
+// 0b5e  SWAP3
+// 0b5f  PUSH2 0x3001
+// 0b62  SWAP1
+// 0b63  DUP2
+// 0b64  DUP12
+// 0b65  DUP2
+// 0b66  DUP4
+// 0b67  DUP2
+// 0b68  SUB
+// 0b69  DUP7
+// 0b6a  ADDMOD
+// 0b6b  MULMOD
+// 0b6c  SWAP3
+// 0b6d  ADDMOD
+// 0b6e  PUSH2 0x2e57
+// 0b71  DUP12
+// 0b72  MOD
+// 0b73  SWAP10
+// 0b74  POP
+// 0b75  SWAP4
+// 0b76  PUSH2 0x3001
+// 0b79  DUP1
+// 0b7a  SWAP2
+// 0b7b  DUP12
+// 0b7c  MULMOD
+// 0b7d  DUP2
+// 0b7e  DUP2
+// 0b7f  DUP2
+// 0b80  SUB
+// 0b81  DUP11
+// 0b82  ADDMOD
+// 0b83  SWAP9
+// 0b84  ADDMOD
+// 0b85  SWAP5
+// 0b86  PUSH2 0x3001
+// 0b89  DUP1
+// 0b8a  DUP1
+// 0b8b  DUP1
+// 0b8c  DUP1
+// 0b8d  DUP1
+// 0b8e  SWAP6
+// 0b8f  DUP16
+// 0b90  MULMOD
+// 0b91  DUP2
+// 0b92  DUP2
+// 0b93  DUP2
+// 0b94  SUB
+// 0b95  DUP14
+// 0b96  ADDMOD
+// 0b97  SWAP12
+// 0b98  ADDMOD
+// 0b99  PUSH2 0x2fe7
+// 0b9c  DUP16
+// 0b9d  MOD
+// 0b9e  SWAP14
+// 0b9f  POP
+// 0ba0  PUSH2 0x2fcf
+// 0ba3  DUP16
+// 0ba4  MOD
+// 0ba5  MULMOD
+// 0ba6  DUP2
+// 0ba7  DUP1
+// 0ba8  DUP3
+// 0ba9  DUP2
+// 0baa  SUB
+// 0bab  DUP12
+// 0bac  ADDMOD
+// 0bad  PUSH1 0x4
+// 0baf  MLOAD
+// 0bb0  PUSH1 0xf0
+// 0bb2  SHR
+// 0bb3  MULMOD
+// 0bb4  SWAP9
+// 0bb5  ADDMOD
+// 0bb6  PUSH1 0x6
+// 0bb8  MLOAD
+// 0bb9  PUSH1 0xf0
+// 0bbb  SHR
+// 0bbc  MULMOD
+// 0bbd  DUP2
+// 0bbe  PUSH2 0x2f29
+// 0bc1  DUP14
+// 0bc2  MOD
+// 0bc3  DUP2
+// 0bc4  DUP10
+// 0bc5  DUP2
+// 0bc6  SUB
+// 0bc7  DUP5
+// 0bc8  ADDMOD
+// 0bc9  MULMOD
+// 0bca  SWAP7
+// 0bcb  ADDMOD
+// 0bcc  SWAP6
+// 0bcd  PUSH2 0x3001
+// 0bd0  DUP1
+// 0bd1  DUP1
+// 0bd2  DUP1
+// 0bd3  DUP1
+// 0bd4  SWAP5
+// 0bd5  DUP16
+// 0bd6  PUSH2 0x3fff
+// 0bd9  AND
+// 0bda  MULMOD
+// 0bdb  DUP2
+// 0bdc  DUP1
+// 0bdd  DUP3
+// 0bde  DUP2
+// 0bdf  SUB
+// 0be0  DUP15
+// 0be1  ADDMOD
+// 0be2  PUSH0
+// 0be3  MLOAD
+// 0be4  PUSH1 0xf0
+// 0be6  SHR
+// 0be7  MULMOD
+// 0be8  SWAP12
+// 0be9  ADDMOD
+// 0bea  PUSH1 0x2
+// 0bec  MLOAD
+// 0bed  PUSH1 0xf0
+// 0bef  SHR
+// 0bf0  MULMOD
+// 0bf1  DUP2
+// 0bf2  PUSH2 0x2fd1
+// 0bf5  DUP15
+// 0bf6  MOD
+// 0bf7  DUP2
+// 0bf8  DUP13
+// 0bf9  DUP2
+// 0bfa  SUB
+// 0bfb  DUP5
+// 0bfc  ADDMOD
+// 0bfd  MULMOD
+// 0bfe  SWAP10
+// 0bff  ADDMOD
+// 0c00  DUP2
+// 0c01  DUP12
+// 0c02  DUP1
+// 0c03  MULMOD
+// 0c04  DUP3
+// 0c05  SUB
+// 0c06  SWAP10
+// 0c07  POP
+// 0c08  DUP2
+// 0c09  DUP12
+// 0c0a  DUP2
+// 0c0b  DUP4
+// 0c0c  DUP2
+// 0c0d  SUB
+// 0c0e  DUP12
+// 0c0f  ADDMOD
+// 0c10  MULMOD
+// 0c11  SWAP8
+// 0c12  ADDMOD
+// 0c13  SWAP7
+// 0c14  PUSH2 0x3001
+// 0c17  SWAP1
+// 0c18  DUP2
+// 0c19  DUP12
+// 0c1a  DUP2
+// 0c1b  DUP4
+// 0c1c  DUP2
+// 0c1d  SUB
+// 0c1e  DUP11
+// 0c1f  ADDMOD
+// 0c20  MULMOD
+// 0c21  SWAP7
+// 0c22  ADDMOD
+// 0c23  SWAP5
+// 0c24  PUSH2 0x3001
+// 0c27  DUP10
+// 0c28  DUP2
+// 0c29  DUP4
+// 0c2a  DUP2
+// 0c2b  SUB
+// 0c2c  DUP6
+// 0c2d  ADDMOD
+// 0c2e  MULMOD
+// 0c2f  DUP13
+// 0c30  MSTORE
+// 0c31  PUSH2 0x3001
+// 0c34  SWAP2
+// 0c35  ADDMOD
+// 0c36  DUP11
+// 0c37  PUSH2 0x400
+// 0c3a  ADD
+// 0c3b  MSTORE
+// 0c3c  SWAP5
+// 0c3d  PUSH2 0x3001
+// 0c40  DUP8
+// 0c41  DUP2
+// 0c42  DUP4
+// 0c43  DUP2
+// 0c44  SUB
+// 0c45  DUP6
+// 0c46  ADDMOD
+// 0c47  MULMOD
+// 0c48  DUP11
+// 0c49  PUSH2 0x300
+// 0c4c  ADD
+// 0c4d  MSTORE
+// 0c4e  PUSH2 0x3001
+// 0c51  SWAP2
+// 0c52  ADDMOD
+// 0c53  DUP9
+// 0c54  PUSH2 0x700
+// 0c57  ADD
+// 0c58  MSTORE
+// 0c59  SWAP1
+// 0c5a  PUSH2 0x3001
+// 0c5d  DUP6
+// 0c5e  DUP2
+// 0c5f  DUP4
+// 0c60  DUP2
+// 0c61  SUB
+// 0c62  DUP6
+// 0c63  ADDMOD
+// 0c64  MULMOD
+// 0c65  DUP9
+// 0c66  PUSH2 0x200
+// 0c69  ADD
+// 0c6a  MSTORE
+// 0c6b  PUSH2 0x3001
+// 0c6e  SWAP2
+// 0c6f  ADDMOD
+// 0c70  DUP7
+// 0c71  PUSH2 0x600
+// 0c74  ADD
+// 0c75  MSTORE
+// 0c76  PUSH2 0x3001
+// 0c79  DUP4
+// 0c7a  DUP2
+// 0c7b  DUP4
+// 0c7c  DUP2
+// 0c7d  SUB
+// 0c7e  DUP6
+// 0c7f  ADDMOD
+// 0c80  MULMOD
+// 0c81  DUP7
+// 0c82  PUSH2 0x100
+// 0c85  ADD
+// 0c86  MSTORE
+// 0c87  PUSH2 0x3001
+// 0c8a  SWAP2
+// 0c8b  ADDMOD
+// 0c8c  DUP5
+// 0c8d  PUSH2 0x500
+// 0c90  ADD
+// 0c91  MSTORE
+// 0c92  POP
+// 0c93  POP
+// 0c94  POP
+// 0c95  POP
+// 0c96  PUSH1 0x10
+// 0c98  ADD
+// 0c99  DUP2
+// 0c9a  PUSH2 @p3_inner (0x0a59)
+// 0c9d  JUMPI
+// 0c9e  POP
+
+// Inverse pass 2 using the shared root stream
+// 0c9f  PUSH2 @inv_p2_outer (0x0ca8)
+// 0ca2  PUSH0
+// 0ca3  MSTORE
+// 0ca4  PUSH2 @shared_p2_roots (0x0255)
+// 0ca7  JUMP
+// @inv_p2_outer
+// 0ca8  JUMPDEST
+// 0ca9  PUSH2 0x3001
+// 0cac  SWAP8
+// 0cad  PUSH2 0x1e0
+// 0cb0  SUB
+// 0cb1  SWAP7
+// 0cb2  DUP9
+// 0cb3  SUB
+// 0cb4  SWAP6
+// 0cb5  DUP9
+// 0cb6  SUB
+// 0cb7  SWAP5
+// 0cb8  DUP9
+// 0cb9  SUB
+// 0cba  PUSH0
+// 0cbb  MSTORE
+// 0cbc  DUP8
+// 0cbd  SUB
+// 0cbe  SWAP2
+// 0cbf  DUP8
+// 0cc0  SUB
+// 0cc1  PUSH1 0x60
+// 0cc3  MSTORE
+// 0cc4  DUP7
+// 0cc5  SUB
+// 0cc6  SWAP2
+// 0cc7  DUP7
+// 0cc8  SUB
+// 0cc9  SWAP5
+// @inv_p2_inner
+// 0cca  JUMPDEST
+// 0ccb  DUP1
+// 0ccc  MLOAD
+// 0ccd  DUP2
+// 0cce  PUSH2 0x2000
+// 0cd1  ADD
+// 0cd2  MLOAD
+// 0cd3  DUP3
+// 0cd4  PUSH2 0x3000
+// 0cd7  ADD
+// 0cd8  MLOAD
+// 0cd9  DUP10
+// 0cda  DUP5
+// 0cdb  PUSH2 0x1000
+// 0cde  ADD
+// 0cdf  MLOAD
+// 0ce0  DUP2
+// 0ce1  DUP1
+// 0ce2  DUP8
+// 0ce3  PUSH2 0x800
+// 0ce6  ADD
+// 0ce7  MLOAD
+// 0ce8  DUP2
+// 0ce9  DUP15
+// 0cea  DUP2
+// 0ceb  DUP4
+// 0cec  DUP2
+// 0ced  SUB
+// 0cee  DUP12
+// 0cef  ADDMOD
+// 0cf0  MULMOD
+// 0cf1  SWAP8
+// 0cf2  ADDMOD
+// 0cf3  DUP2
+// 0cf4  DUP9
+// 0cf5  PUSH2 0x2800
+// 0cf8  ADD
+// 0cf9  MLOAD
+// 0cfa  DUP2
+// 0cfb  DUP15
+// 0cfc  DUP2
+// 0cfd  DUP4
+// 0cfe  DUP2
+// 0cff  SUB
+// 0d00  DUP12
+// 0d01  ADDMOD
+// 0d02  MULMOD
+// 0d03  SWAP8
+// 0d04  ADDMOD
+// 0d05  DUP3
+// 0d06  DUP1
+// 0d07  DUP1
+// 0d08  DUP12
+// 0d09  PUSH2 0x1800
+// 0d0c  ADD
+// 0d0d  MLOAD
+// 0d0e  DUP2
+// 0d0f  PUSH0
+// 0d10  MLOAD
+// 0d11  DUP2
+// 0d12  DUP4
+// 0d13  DUP2
+// 0d14  SUB
+// 0d15  DUP12
+// 0d16  ADDMOD
+// 0d17  MULMOD
+// 0d18  SWAP8
+// 0d19  ADDMOD
+// 0d1a  DUP2
+// 0d1b  DUP16
+// 0d1c  DUP2
+// 0d1d  DUP4
+// 0d1e  DUP2
+// 0d1f  SUB
+// 0d20  DUP9
+// 0d21  ADDMOD
+// 0d22  MULMOD
+// 0d23  SWAP5
+// 0d24  ADDMOD
+// 0d25  DUP2
+// 0d26  DUP1
+// 0d27  DUP13
+// 0d28  PUSH2 0x3800
+// 0d2b  ADD
+// 0d2c  MLOAD
+// 0d2d  DUP2
+// 0d2e  PUSH1 0x60
+// 0d30  MLOAD
+// 0d31  DUP2
+// 0d32  DUP4
+// 0d33  DUP2
+// 0d34  SUB
+// 0d35  DUP15
+// 0d36  ADDMOD
+// 0d37  MULMOD
+// 0d38  SWAP11
+// 0d39  ADDMOD
+// 0d3a  DUP2
+// 0d3b  DUP16
+// 0d3c  DUP2
+// 0d3d  DUP4
+// 0d3e  DUP2
+// 0d3f  SUB
+// 0d40  DUP9
+// 0d41  ADDMOD
+// 0d42  MULMOD
+// 0d43  SWAP5
+// 0d44  ADDMOD
+// 0d45  DUP3
+// 0d46  DUP14
+// 0d47  DUP2
+// 0d48  DUP4
+// 0d49  DUP2
+// 0d4a  SUB
+// 0d4b  DUP6
+// 0d4c  ADDMOD
+// 0d4d  MULMOD
+// 0d4e  DUP13
+// 0d4f  PUSH2 0x2800
+// 0d52  ADD
+// 0d53  MSTORE
+// 0d54  ADDMOD
+// 0d55  DUP10
+// 0d56  PUSH2 0x800
+// 0d59  ADD
+// 0d5a  MSTORE
+// 0d5b  DUP3
+// 0d5c  DUP11
+// 0d5d  DUP2
+// 0d5e  DUP4
+// 0d5f  DUP2
+// 0d60  SUB
+// 0d61  DUP6
+// 0d62  ADDMOD
+// 0d63  MULMOD
+// 0d64  DUP10
+// 0d65  PUSH2 0x3800
+// 0d68  ADD
+// 0d69  MSTORE
+// 0d6a  ADDMOD
+// 0d6b  DUP7
+// 0d6c  PUSH2 0x1800
+// 0d6f  ADD
+// 0d70  MSTORE
+// 0d71  DUP2
+// 0d72  DUP10
+// 0d73  DUP2
+// 0d74  DUP4
+// 0d75  DUP2
+// 0d76  SUB
+// 0d77  DUP9
+// 0d78  ADDMOD
+// 0d79  MULMOD
+// 0d7a  SWAP5
+// 0d7b  ADDMOD
+// 0d7c  SWAP1
+// 0d7d  DUP11
+// 0d7e  DUP8
+// 0d7f  DUP2
+// 0d80  DUP4
+// 0d81  DUP2
+// 0d82  SUB
+// 0d83  DUP7
+// 0d84  ADDMOD
+// 0d85  MULMOD
+// 0d86  SWAP3
+// 0d87  DUP12
+// 0d88  SWAP2
+// 0d89  ADDMOD
+// 0d8a  DUP11
+// 0d8b  DUP7
+// 0d8c  DUP2
+// 0d8d  DUP4
+// 0d8e  DUP2
+// 0d8f  SUB
+// 0d90  DUP6
+// 0d91  ADDMOD
+// 0d92  MULMOD
+// 0d93  DUP6
+// 0d94  PUSH2 0x2000
+// 0d97  ADD
+// 0d98  MSTORE
+// 0d99  DUP11
+// 0d9a  SWAP2
+// 0d9b  ADDMOD
+// 0d9c  DUP4
+// 0d9d  MSTORE
+// 0d9e  DUP9
+// 0d9f  DUP5
+// 0da0  DUP2
+// 0da1  DUP4
+// 0da2  DUP2
+// 0da3  SUB
+// 0da4  DUP6
+// 0da5  ADDMOD
+// 0da6  MULMOD
+// 0da7  DUP4
+// 0da8  PUSH2 0x3000
+// 0dab  ADD
+// 0dac  MSTORE
+// 0dad  DUP9
+// 0dae  SWAP2
+// 0daf  ADDMOD
+// 0db0  DUP2
+// 0db1  PUSH2 0x1000
+// 0db4  ADD
+// 0db5  MSTORE
+// 0db6  PUSH2 0x100
+// 0db9  ADD
+// 0dba  DUP1
+// 0dbb  PUSH2 0x880
+// 0dbe  GT
+// 0dbf  PUSH2 @inv_p2_inner (0x0cca)
+// 0dc2  JUMPI
+// 0dc3  POP
+// 0dc4  POP
+// 0dc5  POP
+// 0dc6  POP
+// 0dc7  POP
+// 0dc8  POP
+// 0dc9  POP
+// 0dca  DUP1
+// 0dcb  PUSH2 @inv_p2_outer (0x0ca8)
+// 0dce  JUMPI
+// 0dcf  POP
+
+// Final inverse pass and paired challenge norm
+// 0dd0  PUSH1 0x80
+// 0dd2  SWAP1
+// 0dd3  PUSH2 0x804
+// 0dd6  SWAP1
+// 0dd7  SWAP2
+// 0dd8  SWAP3
+// @inv_p3
+// 0dd9  JUMPDEST
+// 0dda  PUSH2 0x100
+// 0ddd  DUP5
+// 0dde  PUSH2 0x100
+// 0de1  ADD
+// 0de2  SWAP5
+// 0de3  PUSH0
+// 0de4  MCOPY
+// 0de5  PUSH1 0x60
+// 0de7  MLOAD
+// 0de8  PUSH1 0xe0
+// 0dea  MLOAD
+// 0deb  PUSH2 0x3001
+// 0dee  DUP1
+// 0def  DUP1
+// 0df0  DUP1
+// 0df1  DUP1
+// 0df2  DUP1
+// 0df3  PUSH1 0x40
+// 0df5  MLOAD
+// 0df6  DUP2
+// 0df7  DUP10
+// 0df8  DUP3
+// 0df9  ADDMOD
+// 0dfa  SWAP9
+// 0dfb  DUP3
+// 0dfc  SUB
+// 0dfd  ADDMOD
+// 0dfe  PUSH2 0x1999
+// 0e01  MULMOD
+// 0e02  DUP2
+// 0e03  DUP1
+// 0e04  PUSH1 0xc0
+// 0e06  MLOAD
+// 0e07  DUP2
+// 0e08  DUP10
+// 0e09  DUP3
+// 0e0a  ADDMOD
+// 0e0b  SWAP9
+// 0e0c  DUP3
+// 0e0d  SUB
+// 0e0e  ADDMOD
+// 0e0f  PUSH2 0x519
+// 0e12  MULMOD
+// 0e13  DUP3
+// 0e14  DUP1
+// 0e15  DUP1
+// 0e16  DUP1
+// 0e17  DUP1
+// 0e18  DUP1
+// 0e19  DUP1
+// 0e1a  PUSH1 0x80
+// 0e1c  MLOAD
+// 0e1d  PUSH1 0xa0
+// 0e1f  MLOAD
+// 0e20  DUP3
+// 0e21  DUP2
+// 0e22  DUP4
+// 0e23  ADDMOD
+// 0e24  SWAP14
+// 0e25  SUB
+// 0e26  ADDMOD
+// 0e27  PUSH2 0x2d2f
+// 0e2a  MULMOD
+// 0e2b  DUP2
+// 0e2c  DUP8
+// 0e2d  DUP3
+// 0e2e  ADDMOD
+// 0e2f  SWAP7
+// 0e30  DUP3
+// 0e31  SUB
+// 0e32  ADDMOD
+// 0e33  PUSH2 0x141a
+// 0e36  MULMOD
+// 0e37  SWAP8
+// 0e38  DUP2
+// 0e39  DUP12
+// 0e3a  DUP3
+// 0e3b  ADDMOD
+// 0e3c  SWAP11
+// 0e3d  DUP3
+// 0e3e  SUB
+// 0e3f  ADDMOD
+// 0e40  PUSH2 0x141a
+// 0e43  MULMOD
+// 0e44  DUP2
+// 0e45  DUP1
+// 0e46  DUP1
+// 0e47  DUP1
+// 0e48  DUP1
+// 0e49  DUP1
+// 0e4a  PUSH0
+// 0e4b  MLOAD
+// 0e4c  PUSH1 0x20
+// 0e4e  MLOAD
+// 0e4f  DUP3
+// 0e50  DUP2
+// 0e51  DUP4
+// 0e52  ADDMOD
+// 0e53  SWAP14
+// 0e54  SUB
+// 0e55  ADDMOD
+// 0e56  PUSH2 0x1026
+// 0e59  MULMOD
+// 0e5a  DUP2
+// 0e5b  DUP10
+// 0e5c  DUP3
+// 0e5d  ADDMOD
+// 0e5e  SWAP9
+// 0e5f  DUP3
+// 0e60  SUB
+// 0e61  ADDMOD
+// 0e62  PUSH2 0x2036
+// 0e65  MULMOD
+// 0e66  SWAP8
+// 0e67  DUP2
+// 0e68  DUP14
+// 0e69  DUP3
+// 0e6a  ADDMOD
+// 0e6b  SWAP13
+// 0e6c  DUP3
+// 0e6d  SUB
+// 0e6e  ADDMOD
+// 0e6f  PUSH2 0x2036
+// 0e72  MULMOD
+// 0e73  DUP3
+// 0e74  DUP1
+// 0e75  DUP1
+// 0e76  PUSH2 0x5c7
+// 0e79  DUP2
+// 0e7a  DUP7
+// 0e7b  DUP2
+// 0e7c  SUB
+// 0e7d  DUP7
+// 0e7e  ADDMOD
+// 0e7f  MULMOD
+// 0e80  PUSH2 0x2fe9
+// 0e83  MULMOD
+// 0e84  DUP2
+// 0e85  SUB
+// 0e86  DUP15
+// 0e87  PUSH2 0x300
+// 0e8a  ADD
+// 0e8b  CALLDATALOAD
+// 0e8c  PUSH1 0xf0
+// 0e8e  SHR
+// 0e8f  ADDMOD
+// 0e90  DUP15
+// 0e91  PUSH2 0x1800
+// 0e94  DUP3
+// 0e95  GT
+// 0e96  MUL
+// 0e97  ADD
+// 0e98  DUP1
+// 0e99  MUL
+// 0e9a  SWAP3
+// 0e9b  SWAP2
+// 0e9c  ADDMOD
+// 0e9d  DUP5
+// 0e9e  DUP1
+// 0e9f  SWAP2
+// 0ea0  PUSH2 0x2fe9
+// 0ea3  MULMOD
+// 0ea4  DUP2
+// 0ea5  SUB
+// 0ea6  DUP13
+// 0ea7  PUSH2 0x100
+// 0eaa  ADD
+// 0eab  CALLDATALOAD
+// 0eac  PUSH1 0xf0
+// 0eae  SHR
+// 0eaf  ADDMOD
+// 0eb0  DUP13
+// 0eb1  PUSH2 0x1800
+// 0eb4  DUP3
+// 0eb5  GT
+// 0eb6  MUL
+// 0eb7  ADD
+// 0eb8  DUP1
+// 0eb9  MUL
+// 0eba  ADD
+// 0ebb  DUP4
+// 0ebc  DUP1
+// 0ebd  DUP1
+// 0ebe  PUSH2 0x5c7
+// 0ec1  DUP2
+// 0ec2  DUP7
+// 0ec3  DUP2
+// 0ec4  SUB
+// 0ec5  DUP9
+// 0ec6  ADDMOD
+// 0ec7  MULMOD
+// 0ec8  PUSH2 0x2fe9
+// 0ecb  MULMOD
+// 0ecc  DUP2
+// 0ecd  SUB
+// 0ece  DUP13
+// 0ecf  PUSH2 0x280
+// 0ed2  ADD
+// 0ed3  CALLDATALOAD
+// 0ed4  PUSH1 0xf0
+// 0ed6  SHR
+// 0ed7  ADDMOD
+// 0ed8  DUP13
+// 0ed9  PUSH2 0x1800
+// 0edc  DUP3
+// 0edd  GT
+// 0ede  MUL
+// 0edf  ADD
+// 0ee0  DUP1
+// 0ee1  MUL
+// 0ee2  ADD
+// 0ee3  SWAP3
+// 0ee4  SWAP2
+// 0ee5  ADDMOD
+// 0ee6  DUP5
+// 0ee7  DUP1
+// 0ee8  SWAP2
+// 0ee9  PUSH2 0x2fe9
+// 0eec  MULMOD
+// 0eed  DUP2
+// 0eee  SUB
+// 0eef  DUP10
+// 0ef0  PUSH1 0x80
+// 0ef2  ADD
+// 0ef3  CALLDATALOAD
+// 0ef4  PUSH1 0xf0
+// 0ef6  SHR
+// 0ef7  ADDMOD
+// 0ef8  DUP10
+// 0ef9  PUSH2 0x1800
+// 0efc  DUP3
+// 0efd  GT
+// 0efe  MUL
+// 0eff  ADD
+// 0f00  DUP1
+// 0f01  MUL
+// 0f02  ADD
+// 0f03  DUP4
+// 0f04  DUP1
+// 0f05  DUP1
+// 0f06  PUSH2 0x5c7
+// 0f09  DUP2
+// 0f0a  DUP8
+// 0f0b  DUP2
+// 0f0c  SUB
+// 0f0d  DUP8
+// 0f0e  ADDMOD
+// 0f0f  MULMOD
+// 0f10  PUSH2 0x2fe9
+// 0f13  MULMOD
+// 0f14  DUP2
+// 0f15  SUB
+// 0f16  DUP10
+// 0f17  PUSH2 0x380
+// 0f1a  ADD
+// 0f1b  CALLDATALOAD
+// 0f1c  PUSH1 0xf0
+// 0f1e  SHR
+// 0f1f  ADDMOD
+// 0f20  DUP10
+// 0f21  PUSH2 0x1800
+// 0f24  DUP3
+// 0f25  GT
+// 0f26  MUL
+// 0f27  ADD
+// 0f28  DUP1
+// 0f29  MUL
+// 0f2a  ADD
+// 0f2b  SWAP3
+// 0f2c  SWAP2
+// 0f2d  ADDMOD
+// 0f2e  PUSH2 0x3001
+// 0f31  DUP1
+// 0f32  SWAP2
+// 0f33  PUSH2 0x2fe9
+// 0f36  MULMOD
+// 0f37  DUP2
+// 0f38  SUB
+// 0f39  DUP7
+// 0f3a  PUSH2 0x180
+// 0f3d  ADD
+// 0f3e  CALLDATALOAD
+// 0f3f  PUSH1 0xf0
+// 0f41  SHR
+// 0f42  ADDMOD
+// 0f43  DUP7
+// 0f44  PUSH2 0x1800
+// 0f47  DUP3
+// 0f48  GT
+// 0f49  MUL
+// 0f4a  ADD
+// 0f4b  DUP1
+// 0f4c  MUL
+// 0f4d  ADD
+// 0f4e  PUSH2 0x3001
+// 0f51  DUP1
+// 0f52  DUP1
+// 0f53  DUP5
+// 0f54  DUP7
+// 0f55  ADDMOD
+// 0f56  PUSH2 0x2fe9
+// 0f59  MULMOD
+// 0f5a  DUP2
+// 0f5b  SUB
+// 0f5c  DUP7
+// 0f5d  CALLDATALOAD
+// 0f5e  PUSH1 0xf0
+// 0f60  SHR
+// 0f61  ADDMOD
+// 0f62  DUP7
+// 0f63  PUSH2 0x1800
+// 0f66  DUP3
+// 0f67  GT
+// 0f68  MUL
+// 0f69  ADD
+// 0f6a  DUP1
+// 0f6b  MUL
+// 0f6c  ADD
+// 0f6d  PUSH2 0x3001
+// 0f70  DUP1
+// 0f71  DUP1
+// 0f72  SWAP3
+// 0f73  SWAP5
+// 0f74  DUP2
+// 0f75  SWAP5
+// 0f76  DUP3
+// 0f77  SUB
+// 0f78  ADDMOD
+// 0f79  PUSH2 0x5c7
+// 0f7c  MULMOD
+// 0f7d  PUSH2 0x2fe9
+// 0f80  MULMOD
+// 0f81  DUP2
+// 0f82  SUB
+// 0f83  DUP5
+// 0f84  PUSH1 0x2
+// 0f86  ADD
+// 0f87  SWAP5
+// 0f88  PUSH2 0x200
+// 0f8b  ADD
+// 0f8c  CALLDATALOAD
+// 0f8d  PUSH1 0xf0
+// 0f8f  SHR
+// 0f90  ADDMOD
+// 0f91  DUP5
+// 0f92  PUSH2 0x1800
+// 0f95  DUP3
+// 0f96  GT
+// 0f97  MUL
+// 0f98  ADD
+// 0f99  DUP1
+// 0f9a  MUL
+// 0f9b  ADD
+// 0f9c  ADD
+// 0f9d  DUP4
+// 0f9e  MSIZE
+// 0f9f  GT
+// 0fa0  PUSH2 @inv_p3 (0x0dd9)
+// 0fa3  JUMPI
+// 0fa4  SWAP3
+// 0fa5  POP
+// 0fa6  POP
+// 0fa7  POP
+
+// Norm bound and return
+// 0fa8  PUSH4 0x2075426
+// 0fad  SWAP1
+// 0fae  GT
+// 0faf  ISZERO
+// 0fb0  SWAP1
+// 0fb1  ISZERO
+// 0fb2  AND
+// 0fb3  ISZERO
+// 0fb4  ISZERO
+// 0fb5  PUSH0
+// 0fb6  MSTORE
+// 0fb7  PUSH1 0x20
+// 0fb9  PUSH0
+// 0fba  RETURN
+// @ret_false
+// 0fbb  JUMPDEST
+// 0fbc  PUSH0
+// 0fbd  PUSH0
+// 0fbe  MSTORE
+// 0fbf  PUSH1 0x20
+// 0fc1  PUSH0
+// 0fc2  RETURN
+// @revert
+// 0fc3  JUMPDEST
+// 0fc4  PUSH0
+// 0fc5  PUSH0
+// 0fc6  REVERT
+// @table
+
+object "FalconCore" { code { verbatim_0i_0o(hex"610c0436105f3560e01c63ce975f0318173417610fc35761ffff5f190480617fff0290614fff025f5f6104045b806104000135848682160117816104200135858782160117178161044001358587821601171781610460013585878216011717831792508035848682160117816020013585878216011717816040013585878216011717816060013585878216011717821791506080018061080411602c57508319808316610fc35716610fbb576060515f6130015f0360045b613001813560f01c81836080013560f01c84610180013560f01c85610280013560f01c86610300013560f01c87610100013560f01c88610380013560f01c86808b610200013560f01c9e8a821115178882111517878211151784821115178382111517858211151786821115178f821115179e9d8e61180081118f020180028e6118008d11028c0180028f6118008c11028b018002018f6118008b11028a018002018f61180088110287018002018f61180087110286018002018f61180089110288018002018f6118008a1102890180020101019d612a3a09818a828203089908878080612a3a819809818a8282030899088180808080612a3a819b09818a828203089908611be70981818103870895088180808080612a3a819b09818f828203089e08611be7098181810387089508612ae80982818308595282030859526102d2098281830859528203085952610fcb098181810387089508838080610fcb8195098181810387089508611668098281830859528203085952611fdb098281830859528203085952600201596140801160b957505f6103155f525b6101606128c4610547611dfe612d2b612f75611c8f6116e4610140611f6261197061299e612531612b68612301610c7b610120611ce16116c461241661093e61246e61139f6104bc610100612fb0611e12611f21612c19610c1361166061299360e0612220612549612bdb61270b6112c5612443610e2560c06125466124626123c2610e806112ee612dce61261060a0610bc6612c4c6113de612ad36123806125c06122516080612b6f610a4f612c46612ceb61090f611d2c610dd65f51565b613001975b80610800015181518261100001518361180001518c8080888861280001510981818103880896088180808a8a612000015109818181038908970881808080808e8e613800015109818181038b0899088e098181810387089508818080808f8f613000015109818181038d089b088f09818181038608940882908f09828183088c528203088961080001528f09828183088861100001528203088561180001528c8080928d09818181038708950881808080958f0981818103880896088c09828183088761200001528203088461280001529087098a8183088361300001528a038a910881613800015261010001806108801161031a575050505050505050508061031557740818c32b545d32d16ab2fbe33db0f10bce45eac782610f917406b1b03c3fcb8944f6d8371bc10860c449139c2b1b610dcb7405518f4ab2d74f31f9aa034d835c6b735898fcd7cd611a4a74081b73f22b06aaeaa12ae0e8f4bfd9189d027c2e8361277f740646e7cb7a60dd3493600a3b8b994f77c1278061c661244974060214834aed0e9f21bd6356f01e81c526d3e3e941610bc874037b551d1e64ccd1828b679320952b1bb60c1887c36126a2740515bcb2d69c0397d4b3390a77d1f97e5d139fafc9611bba7409b65a8d111a486b458330f9f0c9110475dd229a3b612b80740afc1ad458a5403c377e771bd62e227d8906ed2c076127387408d0dcf292864876268c758fd27fee1a3ad0c82df761065e7404cd190cb42c76807256085080065a0eb123d754c361151f740845e56bfe84f71db9875b0f908b409736524ca5866126bf74055178ac8eb8309b093f22f482e4950c3fa9da2be76114d47407531189f57b7db0c76e5df72864412802670c528d6123527406ac6d093845120ca2d0770a01191bc71251a1a134612077740804690f3a3eae7e41516c4c2d20972b9527de17b461144b74032fd9880e093a64907eb816c84a221c0d2a465df1611ce2740689eb253cd6470b6e1b727bf120ac185deebdd6fe611c4f737e104462143b35d3629c133b2464a726c29fada4610fd5740674145103e46146907ac88a7f3d83f9bf8aeaabb06124e274035bb6f93c32c3cfc24e11c4648cffe71d8d57507461087e740bc4037c12acfb079fa7f2aa22d74e95c76775ac16610d2474071c18dbc822f6bca24aa49fa9b166bf692c975889610fd9740b949ed73a178a347ed01d3394e3b8aa6ce1e49712612a6f74093a941445a7745bd77135d566602488789999a7b261067f740643dd80294d895e8467496a2813f7c930882662f9610e3474094cc11fe26375a1b624e1e670e7ea898d11ca4c666114ab740496a47966ada1096cd7e676c37779bfbce8bd628c612f6174014a7826a2cdd30e16115e427f53568e59ac79e800612ffe74092663de20c63ede19a9183a0db5572c367a1f63ca61087673fcae67b23e89b36d24b0791587f6a367aaa88313612f90740a4bb909d21b2d8f60ac8e75db42ad859b17729a93611f107406389649cdfe85ce6e084f5b87cf0a48216db0db7861056273aad993eb6afd29dd0c413475d442dcc8d00a6fc16101ed7405a58acde79dbce73ce46594fc46910b5ef9fde63a611abd73b14f10993b4fdf86b742cd78653dbe61276b8527610490740883eee0cacad435072f597a53a463f711265aacbe612b4a740af7df79350ce1b32dad81e14139ceea369a2841b9612bd8740438977d473c2cb8ab8c0e3c48077f04babc4ac81e612e6d7409819060cf36813dc35d251cb2f75feb03c98cab516125fb7403dd0adb284695bfb74966dee09f5f6a6b35fb54b161186a74043298e7a0b442dfd0f87e6c788c5ecda83dc6ca8461267c740703e8247e04f68bee4df9dd25b24561400e08c63a611786740aa17cfe8cd788c1cc99e035e480bc082794182c4d611c91740121c02e6254d7f166c647decdf59614602b1a203061213d7405f4e135c84884a42d6f601ac8d5df212114df028c6103ea7403fb669804d52935a75730a1b26baa9f73c5a9a49a6113e0736886a9d20e9c1583d1c11ddb49ba9c1712a7ae3c61258b740756eee9e40487bd2099ce3de54932ef30ab5b050d61139b7408203314898f796558bbaf7628175627e00b91409c6106017405bd1b009148c6e4e5ce4dc57bec9d3581845b54d561126a73902fced96626eae372837c520e27818608fc6672601b7409ffa0c0aa2e4c2e8d406924fd7a21e184ec6d28f461214e740404e13d0c5c97911e2b5806a6a5bd2e622e8068ce6103f97336bdb39948ac5ecc4bf7ea555e19abf47d92e238610660740855237b8f948a6dfb5ad65e288cc385845bb58b6d611394740b95c349cfb6851a167dcd3880d0cc10d9af679292610b2b74064546c4ad1bda2f021fcc5e78f5c2c51d42184a5f6101627401a759fd27f62ab505d506b1cdd46890e78b6f42d36124a17357bc40b2a82b9bd269b4f289dc2d431481b655076101867409fe168c9330880d71c7c021df5783cd75957fd18d61210874013bc14f5ba90a296932ae0fc47359b7f1de8e05cb610961740a8c0625ff184cab736f725d3a58e633ed087258cb611c146104045b9161396b8106916130018180098361070001518461060001518561040001518661050001516130018089610300015187098181810387089508613001808a6102000151880981818103870895086130018080808d61010001518b0981818103880896088a098181810385089308613001808080808f518d09818181038b0899088f355f528c098181810386089408612f118c069a5081808092612fdb8f060981808281038708600c5160f01c099408600e5160f01c0981612f6f8d068185810384080992089161300180808080948f60961c0981808281038a0860085160f01c099708600a5160f01c0981612f758e06818881038408099508818b8183810387080993089261300190818b818381038608099208612e578b0699509361300180918b09818181038a089808946130018080808080958f09818181038d089b08612fe78f069d50612fcf8f060981808281038b0860045160f01c09980860065160f01c0981612f298d068189810384080996089561300180808080948f613fff160981808281038e085f5160f01c099b0860025160f01c0981612fd18e06818c81038408099908818b800982039950818b818381038b080997089661300190818b818381038a080996089461300189818381038508098c5261300191088a61040001529461300187818381038508098a610300015261300191088861070001529061300185818381038508098861020001526130019108866106000152613001838183810385080986610100015261300191088461050001525050505060100181610a595750610ca85f52610255565b613001976101e0039688039588039488035f5287039187036060528603918603945b8051816120000151826130000151898461100001518180876108000151818e818381038b0809970881886128000151818e818381038b080997088280808b6118000151815f51818381038b08099708818f81838103880809940881808c613800015181606051818381038e08099a08818f818381038808099408828d818381038508098c612800015208896108000152828a81838103850809896138000152088661180001528189818381038808099408908a8781838103860809928b91088a86818381038508098561200001528a91088352888481838103850809836130000152889108816110000152610100018061088011610cca575050505050505080610ca857506080906108049091925b6101008461010001945f5e60605160e0516130018080808080604051818982089882030861199909818060c0518189820898820308610519098280808080808060805160a051828183089d0308612d2f09818782089682030861141a0997818b82089a82030861141a098180808080805f51602051828183089d03086110260981898208988203086120360997818d82089c820308612036098280806105c781868103860809612fe90981038e610300013560f01c088e611800821102018002929108848091612fe90981038c610100013560f01c088c611800821102018002018380806105c781868103880809612fe90981038c610280013560f01c088c61180082110201800201929108848091612fe9098103896080013560f01c0889611800821102018002018380806105c781878103870809612fe909810389610380013560f01c0889611800821102018002019291086130018091612fe909810386610180013560f01c0886611800821102018002016130018080848608612fe9098103863560f01c0886611800821102018002016130018080929481948203086105c709612fe90981038460020194610200013560f01c08846118008211020180020101835911610dd95792505050630207542690111590151615155f5260205ff35b5f5f5260205ff35b5f5ffd") } }
