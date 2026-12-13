@@ -93,10 +93,8 @@ C("_F10_SD", sum(0xFFFF0000 << (64 * i) for i in range(4)))
 C("_F10_H64", ((1 << 64) - 1) << 64)
 # key range check on sixteen 16-bit fields: a field >= q has bit 15 or 14 set, or bit 14 of
 # (field & 0x3fff) + 2^14 - q
-C("_F10_K_HI", sum(0xC000 << (16 * i) for i in range(16)))
-C("_F10_K_LO", sum(0x3FFF << (16 * i) for i in range(16)))
-C("_F10_K_CQ", sum(((1 << 14) - q) << (16 * i) for i in range(16)))
-C("_F10_K_B14", sum(0x4000 << (16 * i) for i in range(16)))
+C("_F10_K_BIT", sum(0x8000 << (16 * i) for i in range(16)))
+C("_F10_K_ADD", sum(((1 << 15) - q) << (16 * i) for i in range(16)))
 
 
 
@@ -537,10 +535,12 @@ function _f10ProdSub(uint256[] memory A, uint256[] memory h, uint256 zp) pure re
         let p := add(A, 32)
         let kp := add(h, 32)
         for {{ let e := add(p, 0x1000) }} lt(p, e) {{ p := add(p, 64) }} {{
-{indent(["let C := mload(kp)", "bad := or(bad, or(and(C, _F10_K_HI), and(add(and(C, _F10_K_LO), _F10_K_CQ), _F10_K_B14)))", "let W := mload(p)", BAR("W"), "let K := and(C, _F10_M16)", "let lo := mul(W, K)", "let hi := mulmod(W, K, not(0))", "hi := sub(sub(hi, lo), lt(hi, lo))", RED("hi"), "W := add(lo, mul(hi, shr(240, mload(zp))))", RED("W"), "mstore(p, W)", "W := mload(add(p, 32))", BAR("W"), "K := and(shr(16, C), _F10_M16)", "lo := mul(W, K)", "hi := mulmod(W, K, not(0))", "hi := sub(sub(hi, lo), lt(hi, lo))", RED("hi"), "W := add(lo, mul(hi, shr(240, mload(add(zp, 2)))))", RED("W"), "mstore(add(p, 32), W)"], 12)}
+{indent(["let C := mload(kp)", "bad := or(bad, or(C, add(C, _F10_K_ADD)))", "let W := mload(p)", BAR("W"), "let K := and(C, _F10_M16)", "let lo := mul(W, K)", "let hi := mulmod(W, K, not(0))", "hi := sub(sub(hi, lo), lt(hi, lo))", RED("hi"), "W := add(lo, mul(hi, shr(240, mload(zp))))", RED("W"), "mstore(p, W)", "W := mload(add(p, 32))", BAR("W"), "K := and(shr(16, C), _F10_M16)", "lo := mul(W, K)", "hi := mulmod(W, K, not(0))", "hi := sub(sub(hi, lo), lt(hi, lo))", RED("hi"), "W := add(lo, mul(hi, shr(240, mload(add(zp, 2)))))", RED("W"), "mstore(add(p, 32), W)"], 12)}
             zp := add(zp, 4)
             kp := add(kp, 32)
         }}
+        // If a carry crossed a field, its input already had a high bit set.
+        bad := and(bad, _F10_K_BIT)
     }}
 }}
 """

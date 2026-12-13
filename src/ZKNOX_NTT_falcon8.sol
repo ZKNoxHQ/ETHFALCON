@@ -59,10 +59,8 @@ uint256 constant _Q8_6 = 0x00012006000120060001200600012006000120060001200600012
 uint256 constant _Q8_9 = 0x0001b0090001b0090001b0090001b0090001b0090001b0090001b0090001b009;
 uint256 constant _Q8_12 = 0x0002400c0002400c0002400c0002400c0002400c0002400c0002400c0002400c;
 // key range check on sixteen 16-bit fields
-uint256 constant _K_HI = 0xc000c000c000c000c000c000c000c000c000c000c000c000c000c000c000c000;
-uint256 constant _K_LO = 0x3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff;
-uint256 constant _K_CQ = 0x0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff;
-uint256 constant _K_B14 = 0x4000400040004000400040004000400040004000400040004000400040004000;
+uint256 constant _K_BIT = 0x8000800080008000800080008000800080008000800080008000800080008000;
+uint256 constant _K_ADD = 0x4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff;
 // gather of eight lanes into eight 16-bit fields
 uint256 constant _G0246 = 0x00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff;
 uint256 constant _G0145 = 0x0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff;
@@ -295,7 +293,7 @@ function _fw8Sub(uint256[] memory A, uint256[] memory pk, uint256 tb) pure retur
         let zp := add(tb, 2048)
         for { let e := add(p, 0x800) } lt(p, e) { p := add(p, 64) } {
             let C := mload(kp)
-            bad := or(bad, or(and(C, _K_HI), and(add(and(C, _K_LO), _K_CQ), _K_B14)))
+            bad := or(bad, or(C, add(C, _K_ADD)))
             let W := mload(p)
             W := sub(W, mul(and(shr(18, mul(W, 21)), _Q5), 12289))
             let K := and(C, _M16)
@@ -319,6 +317,8 @@ function _fw8Sub(uint256[] memory A, uint256[] memory pk, uint256 tb) pure retur
             zp := add(zp, 4)
             kp := add(kp, 32)
         }
+        // If a carry crossed a field, its input already had a high bit set.
+        bad := and(bad, _K_BIT)
     }
 }
 

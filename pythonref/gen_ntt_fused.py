@@ -654,17 +654,39 @@ uint256 constant _M16HI = {hx(M16HI)};
 ///         coefficient is >= q; norm = sum of min(v, q - v)^2, as in
 ///         falcon_normalize (meaningful only when outOfRange == 0).
 function _s2NormCompact(uint256[] memory c) pure returns (uint256 outOfRange, uint256 norm) {{
+    return _s2NormWords(c, 32);
+}}
+
+uint256 constant _SHIFT_H = {hx(rep16(6144))};
+uint256 constant _COMP_2H = {hx(rep16(12288))};
+uint256 constant _GUARD_Q = {hx(rep16(32768-q))};
+
+/// @dev Caller checks the length. For valid r, v = (r + H) mod q = H + center(r),
+///      H = 6144. Hence center(r)^2 = H^2 - v*(2H-v). Reverse eight pairs
+///      and extract digit 7 in base 2^32 from the sum of the two products.
+///      Earlier digits are bounded by 14*12288^2, digit 7 by 16*H^2.
+///      If a lane is invalid, only the nonzero flag is meaningful.
+function _s2NormWords(uint256[] memory c, uint256 words) pure returns (uint256 outOfRange, uint256 norm) {{
     assembly ("memory-safe") {{
         let p := add(c, 32)
-        let pe := add(p, 1024)
+        let pe := add(p, shl(5, words))
+        norm := mul(words, 603979776)
         for {{}} lt(p, pe) {{ p := add(p, 32) }} {{
             let v := mload(p)
-            // v >= q  <=>  bit 15 or bit 14 of v, or bit 14 of ((v & 0x3fff) + 2^14 - q)
-            outOfRange := or(outOfRange, and(v, {hx(rep16(0xC000))}))
-            outOfRange := or(outOfRange, and(add(and(v, {hx(rep16(0x3FFF))}), {hx(rep16((1 << 14) - q))}), {hx(rep16(0x4000))}))
+            // Any carry here implies a raw high bit, which is also checked.
+            outOfRange := or(outOfRange, or(v, add(v, _GUARD_Q)))
+            v := add(v, _SHIFT_H)
+            v := sub(v, mul(shr(15, and(add(v, _GUARD_Q), _H16)), 12289))
             let f := 0
-{indent(CENTRE16, 12)}
+            f := sub(_COMP_2H, v)
+            f := or(shl(128, f), shr(128, f))
+            f := or(shl(64, and(f, _M64LO)), shr(64, and(f, _M64HI)))
+            f := or(shl(32, and(f, _M32LO)), shr(32, and(f, _M32HI)))
+            let even := mul(and(v, _M16LO), and(f, _M16LO))
+            let odd := mul(and(shr(16, v), _M16LO), and(shr(16, f), _M16LO))
+            norm := sub(norm, shr(224, add(even, odd)))
         }}
+        outOfRange := and(outOfRange, _H16)
     }}
 }}
 

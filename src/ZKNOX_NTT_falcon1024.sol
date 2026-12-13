@@ -94,10 +94,8 @@ uint256 constant _F10_SB = 0x0000000000000000ffffffff000000000000000000000000fff
 uint256 constant _F10_SC = 0x000000000000ffff000000000000ffff000000000000ffff000000000000ffff;
 uint256 constant _F10_SD = 0x00000000ffff000000000000ffff000000000000ffff000000000000ffff0000;
 uint256 constant _F10_H64 = 0x00000000000000000000000000000000ffffffffffffffff0000000000000000;
-uint256 constant _F10_K_HI = 0xc000c000c000c000c000c000c000c000c000c000c000c000c000c000c000c000;
-uint256 constant _F10_K_LO = 0x3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff;
-uint256 constant _F10_K_CQ = 0x0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff;
-uint256 constant _F10_K_B14 = 0x4000400040004000400040004000400040004000400040004000400040004000;
+uint256 constant _F10_K_BIT = 0x8000800080008000800080008000800080008000800080008000800080008000;
+uint256 constant _F10_K_ADD = 0x4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff;
 uint256 constant _F10_Q8x2 = 0x0000600200006002000060020000600200006002000060020000600200006002;
 uint256 constant _F10_Q8x3 = 0x0000900300009003000090030000900300009003000090030000900300009003;
 uint256 constant _F10_Q8x4 = 0x0000c0040000c0040000c0040000c0040000c0040000c0040000c0040000c004;
@@ -745,7 +743,7 @@ function _f10ProdSub(uint256[] memory A, uint256[] memory h, uint256 zp) pure re
         let kp := add(h, 32)
         for { let e := add(p, 0x1000) } lt(p, e) { p := add(p, 64) } {
             let C := mload(kp)
-            bad := or(bad, or(and(C, _F10_K_HI), and(add(and(C, _F10_K_LO), _F10_K_CQ), _F10_K_B14)))
+            bad := or(bad, or(C, add(C, _F10_K_ADD)))
             let W := mload(p)
             W := sub(W, mul(and(shr(18, mul(W, 21)), _F10_Q5), 12289))
             let K := and(C, _F10_M16)
@@ -769,6 +767,8 @@ function _f10ProdSub(uint256[] memory A, uint256[] memory h, uint256 zp) pure re
             zp := add(zp, 4)
             kp := add(kp, 32)
         }
+        // If a carry crossed a field, its input already had a high bit set.
+        bad := and(bad, _F10_K_BIT)
     }
 }
 

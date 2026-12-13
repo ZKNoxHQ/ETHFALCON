@@ -631,3 +631,57 @@ montre quatre postes qui ne sont pas l'arithmétique du tour :
   d'ADR-010 à l'octet près.
 - Un déploiement de helper par chaîne pour ce code hash, comme à chaque
   changement du helper.
+
+## ADR-016 — Helper Keccak-f[1600] diagonal appelé en lanes propres, normes par produits complémentaires
+
+**Contexte**
+Après ADR-015, une permutation coûte 28 227 gas par l'entrée résidente et les
+permutations restent le premier poste des deux vérifieurs. Le générateur
+ML-DSA d'ETHDILITHIUM (`perf/dot-kernels`, 5490308) porte une permutation dite
+diagonale, issue de la PR #615 de pq-ratchets (MIT) : 21 811 gas sur des lanes
+propres. Sa représentation interne n'est plus la forme à quatre copies, donc
+garder des lanes répliquées à l'interface ne rapporte plus rien (22 737 gas
+par l'entrée 801). Par ailleurs les deux normes du vérifieur repliaient chaque
+champ sur |z| avant de l'élever au carré, et les contrôles de plage masquaient
+chaque mot deux fois.
+
+**Décision**
+1. `test/f1600_zknox.hex` est généré par `pythonref/gen_keccak_diagonal.py` :
+   23 833 octets, code hash
+   `0x00f497d8e04ceac8ae4430fb0b09a92b890b5bd49526c3d11510987d9c7beeab`. Les
+   trois entrées gardent leur sens : 800 octets, 25 lanes propres ; 801,
+   25 lanes répliquées ; toute autre longueur, SHAKE256 du calldata sur 136
+   octets.
+2. Les vérifieurs appellent l'entrée 800. L'état est 25 mots d'une lane,
+   l'absorption n'applique plus REP4, le sampler assemble quatre lanes par
+   décalages. Les fonctions de l'entrée 801 restent, pour le test qui compare
+   les deux entrées au helper Fireblocks.
+3. Normes : avec H = 6144 et z centré, z² = H² − (H + z)(H − z). La norme part
+   de n·H² et retire le chiffre 7, en base 2³², de la somme des deux produits
+   des champs contre leurs paires renversées. `_s2NormWords` sert les deux
+   tailles.
+4. Contrôles de plage de s2 et de la clé : `or(v, v + (2¹⁵ − q))` accumulé
+   sans masque, bit 15 lu après la boucle. Le sens ne change pas : un champ
+   ≥ q fait rejeter.
+5. ABI, sel, bornes, formats de s2 et de la clé inchangés. Aucun test n'est
+   modifié.
+
+**Conséquences**
+- `ZKNOX_falcon8.verify` 405 629 → 340 168, `ZKNOX_falcon1024.verify`
+  767 605 → 645 502 (KAT 0). Sur les 100 KAT en transactions, exécution
+  moyenne 741 974 → 600 725 et 1 106 582 → 908 075.
+- Troisième helper lié par code hash : helper et vérifieurs se déploient
+  ensemble. Création du helper : 5 130 466 gas (4 959 769 avant). Marge
+  EIP-170 du helper : 743 octets.
+- Le cœur du helper est du code tiers sous MIT ; les attributions sont en tête
+  du générateur. Le contrôle fait à l'intégration est le mini-EVM (1 666
+  états par entrée, 287 longueurs SHAKE256), la comparaison forge au helper
+  Fireblocks et les KAT. La preuve symbolique annoncée par ses auteurs n'a pas
+  été rejouée.
+- `pythonref/gen_keccak_helper.py` et son contrôle des fenêtres valides ne
+  décrivent plus le helper courant : ils régénèrent celui d'ADR-015.
+- La marge restante notée par ADR-015 (interface à copie haute seule) est sans
+  objet, la représentation ayant changé.
+- Le sampler reporte toujours les lanes en reste d'un bloc sans les lire en
+  groupe court : une permutation de plus que la définition quand la sortie s'y
+  termine (2^-54,6 en 512, 2^-32,4 en 1024). Ce comportement précède cet ADR.

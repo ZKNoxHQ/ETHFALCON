@@ -15,7 +15,7 @@ pragma solidity ^0.8.25;
 
 import {hashToPointNormS1c} from "./ZKNOX_falcon_core8.sol";
 import {falconProduct1024} from "./ZKNOX_NTT_falcon1024.sol";
-import {_Q16, _CEN16, _H16, _M64LO, _M64HI, _M32LO, _M32HI, _M16LO, _M16HI} from "./ZKNOX_NTT_falcon_fused.sol";
+import {_s2NormWords} from "./ZKNOX_NTT_falcon_fused.sol";
 
 uint256 constant falcon1024_S256 = 64;
 uint256 constant sigBound1024 = 70265242;
@@ -24,38 +24,7 @@ uint256 constant sigBound1024 = 70265242;
 ///         (64 words of sixteen 16-bit fields), same SWAR as _s2NormCompact
 function _s2NormCompact1024(uint256[] memory c) pure returns (uint256 outOfRange, uint256 norm) {
     require(c.length == 64, "s2 length");
-    assembly ("memory-safe") {
-        let p := add(c, 32)
-        let pe := add(p, 2048)
-        for {} lt(p, pe) { p := add(p, 32) } {
-            let v := mload(p)
-            // v >= q  <=>  bit 15 or bit 14 of v, or bit 14 of ((v & 0x3fff) + 2^14 - q)
-            outOfRange := or(outOfRange, and(v, 0xc000c000c000c000c000c000c000c000c000c000c000c000c000c000c000c000))
-            outOfRange := or(
-                outOfRange,
-                and(
-                    add(
-                        and(v, 0x3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff),
-                        0x0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff
-                    ),
-                    0x4000400040004000400040004000400040004000400040004000400040004000
-                )
-            )
-            let f := 0
-            // centre: fields with v > q/2 take q - v
-            f := and(add(v, _CEN16), _H16)
-            f := or(f, sub(f, shr(15, f)))
-            v := xor(v, and(f, xor(v, sub(_Q16, v))))
-            // reverse the sixteen fields
-            f := or(shl(128, v), shr(128, v))
-            f := or(shl(64, and(f, _M64LO)), shr(64, and(f, _M64HI)))
-            f := or(shl(32, and(f, _M32LO)), shr(32, and(f, _M32HI)))
-            f := or(shl(16, and(f, _M16LO)), shr(16, and(f, _M16HI)))
-            // even fields against reversed even fields, odd against reversed odd
-            norm := add(norm, shr(224, mul(and(v, _M16LO), and(shr(16, f), _M16LO))))
-            norm := add(norm, shr(224, mul(and(shr(16, v), _M16LO), and(f, _M16LO))))
-        }
-    }
+    return _s2NormWords(c, 64);
 }
 
 /// @notice squared norm ||s2||^2 + ||h - s1||^2 of a Falcon-1024 signature, with

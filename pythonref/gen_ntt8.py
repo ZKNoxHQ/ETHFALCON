@@ -286,8 +286,7 @@ def subring():
     values carry R^-1, cancelled by the constants of the fold)."""
     L = [
         "let C := mload(kp)",
-        # C >= q on a field  <=>  bit 15 or 14 of the field, or bit 14 of ((C & 0x3fff) + 2^14 - q)
-        "bad := or(bad, or(and(C, _K_HI), and(add(and(C, _K_LO), _K_CQ), _K_B14)))",
+        "bad := or(bad, or(C, add(C, _K_ADD)))",
     ]
     for s in (0, 1):
         pp = "p" if s == 0 else "add(p, 32)"
@@ -355,10 +354,8 @@ uint256 constant _M16 = {hx(rep8(0xFFFF))};
 uint256 constant _Q5 = {hx(rep8(0x1F))};
 {chr(10).join(f"uint256 constant {B[k]} = {hx(rep8(k * q))};" for k in KS)}
 // key range check on sixteen 16-bit fields
-uint256 constant _K_HI = {hx(sum(0xC000 << (16 * i) for i in range(16)))};
-uint256 constant _K_LO = {hx(sum(0x3FFF << (16 * i) for i in range(16)))};
-uint256 constant _K_CQ = {hx(sum(((1 << 14) - q) << (16 * i) for i in range(16)))};
-uint256 constant _K_B14 = {hx(sum(0x4000 << (16 * i) for i in range(16)))};
+uint256 constant _K_BIT = {hx(sum(0x8000 << (16 * i) for i in range(16)))};
+uint256 constant _K_ADD = {hx(sum(((1 << 15) - q) << (16 * i) for i in range(16)))};
 // gather of eight lanes into eight 16-bit fields
 uint256 constant _G0246 = {hx(sum(0xFFFFFFFF << (64 * i) for i in range(4)))};
 uint256 constant _G0145 = {hx(0xFFFFFFFFFFFFFFFF | (0xFFFFFFFFFFFFFFFF << 128))};
@@ -426,6 +423,8 @@ function _fw8Sub(uint256[] memory A, uint256[] memory pk, uint256 tb) pure retur
             zp := add(zp, 4)
             kp := add(kp, 32)
         }}
+        // If a carry crossed a field, its input already had a high bit set.
+        bad := and(bad, _K_BIT)
     }}
 }}
 

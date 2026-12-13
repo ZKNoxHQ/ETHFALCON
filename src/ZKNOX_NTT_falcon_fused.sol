@@ -854,37 +854,39 @@ uint256 constant _M16HI = 0xffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff
 ///         coefficient is >= q; norm = sum of min(v, q - v)^2, as in
 ///         falcon_normalize (meaningful only when outOfRange == 0).
 function _s2NormCompact(uint256[] memory c) pure returns (uint256 outOfRange, uint256 norm) {
+    return _s2NormWords(c, 32);
+}
+
+uint256 constant _SHIFT_H = 0x1800180018001800180018001800180018001800180018001800180018001800;
+uint256 constant _COMP_2H = 0x3000300030003000300030003000300030003000300030003000300030003000;
+uint256 constant _GUARD_Q = 0x4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff;
+
+/// @dev Caller checks the length. For valid r, v = (r + H) mod q = H + center(r),
+///      H = 6144. Hence center(r)^2 = H^2 - v*(2H-v). Reverse eight pairs
+///      and extract digit 7 in base 2^32 from the sum of the two products.
+///      Earlier digits are bounded by 14*12288^2, digit 7 by 16*H^2.
+///      If a lane is invalid, only the nonzero flag is meaningful.
+function _s2NormWords(uint256[] memory c, uint256 words) pure returns (uint256 outOfRange, uint256 norm) {
     assembly ("memory-safe") {
         let p := add(c, 32)
-        let pe := add(p, 1024)
+        let pe := add(p, shl(5, words))
+        norm := mul(words, 603979776)
         for {} lt(p, pe) { p := add(p, 32) } {
             let v := mload(p)
-            // v >= q  <=>  bit 15 or bit 14 of v, or bit 14 of ((v & 0x3fff) + 2^14 - q)
-            outOfRange := or(outOfRange, and(v, 0xc000c000c000c000c000c000c000c000c000c000c000c000c000c000c000c000))
-            outOfRange := or(
-                outOfRange,
-                and(
-                    add(
-                        and(v, 0x3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff3fff),
-                        0x0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff0fff
-                    ),
-                    0x4000400040004000400040004000400040004000400040004000400040004000
-                )
-            )
+            // Any carry here implies a raw high bit, which is also checked.
+            outOfRange := or(outOfRange, or(v, add(v, _GUARD_Q)))
+            v := add(v, _SHIFT_H)
+            v := sub(v, mul(shr(15, and(add(v, _GUARD_Q), _H16)), 12289))
             let f := 0
-            // centre: fields with v > q/2 take q - v
-            f := and(add(v, _CEN16), _H16)
-            f := or(f, sub(f, shr(15, f)))
-            v := xor(v, and(f, xor(v, sub(_Q16, v))))
-            // reverse the sixteen fields
-            f := or(shl(128, v), shr(128, v))
+            f := sub(_COMP_2H, v)
+            f := or(shl(128, f), shr(128, f))
             f := or(shl(64, and(f, _M64LO)), shr(64, and(f, _M64HI)))
             f := or(shl(32, and(f, _M32LO)), shr(32, and(f, _M32HI)))
-            f := or(shl(16, and(f, _M16LO)), shr(16, and(f, _M16HI)))
-            // even fields against reversed even fields, odd against reversed odd
-            norm := add(norm, shr(224, mul(and(v, _M16LO), and(shr(16, f), _M16LO))))
-            norm := add(norm, shr(224, mul(and(shr(16, v), _M16LO), and(f, _M16LO))))
+            let even := mul(and(v, _M16LO), and(f, _M16LO))
+            let odd := mul(and(shr(16, v), _M16LO), and(shr(16, f), _M16LO))
+            norm := sub(norm, shr(224, add(even, odd)))
         }
+        outOfRange := and(outOfRange, _H16)
     }
 }
 

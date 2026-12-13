@@ -1,5 +1,115 @@
 # VERSION.md — changelog
 
+## [unreleased] — 2026-12-13 — Falcon-1024 sur le helper diagonal, norme de s2 commune aux deux tailles — 767 605 → 645 502
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| `ZKNOX_falcon1024.verify`, KAT 0 (`testBenchVerifyNIST1024`) | 767 605 | **645 502** (−15,9 %) |
+| moyenne sur les KAT 0 à 9 | 780 152 | 654 220 |
+| 100 KAT NIST en transactions séparées, exécution moyenne | 1 106 582 | **908 075** (−17,9 %) |
+| les mêmes, reçu entier avec calldata | 1 215 969 | 1 017 462 |
+
+Profil interne (`test/profile1024.t.sol`, moyennes sur dix KAT) : norme et
+contrôle de s2 23 709 → 21 141, produit avec contrôle de la clé
+164 666 → 163 520, hash-to-point et norme de s1 576 658 → 454 970.
+
+179/179 tests, inchangés. Runtime de `ZKNOX_falcon1024` : 21 210 → 20 829
+octets. Même helper que `ZKNOX_falcon8` (entrée suivante, ADR-016), même code
+hash lié.
+
+- `_s2NormCompact1024` appelle `_s2NormWords(c, 64)` : le SWAR dupliqué
+  disparaît de `ZKNOX_falcon1024_core.sol`.
+- `_f10ProdSub` : contrôle de la clé par `or(C, C + (2¹⁵ − q))`, comme
+  `_fw8Sub` ; `pythonref/gen_ntt1024.py` régénère `ZKNOX_NTT_falcon1024.sol`
+  à l'octet près.
+- Le sampler est celui de Falcon-512 (`hashToPointNormS1c`) ; rien n'est
+  propre à 1024 dans le hash-to-point.
+
+### Branches
+`exp/pq-verifier-gas` porte désormais Falcon-512 et Falcon-1024 : elle avance
+sur `exp/falcon1024` (9e303a8) puis reçoit ce changement en un seul commit.
+`exp/falcon1024` n'est plus alimentée.
+
+## [unreleased] — 2026-12-13 — helper Keccak-f[1600] diagonal appelé en lanes propres, normes par produits complémentaires — 405 629 → 340 168
+
+### Measured
+| | avant | après |
+|---|---:|---:|
+| une permutation, entrée 800 octets (mini-EVM, `check_keccak_diagonal.py`) | 29 312 | **21 811** (−25,6 %) |
+| une permutation, entrée 801 octets | 28 227 | 22 737 |
+| `ZKNOX_falcon8.verify`, message de 32 octets (`testBenchVerifyNIST`) | 405 629 | **340 168** (−16,1 %) |
+| `test_gas_verify_8` | 471 660 | 406 199 |
+| 100 KAT NIST en transactions séparées, exécution moyenne | 741 974 | **600 725** (−19,0 %) |
+| les mêmes, reçu entier avec calldata | 821 448 | 680 199 |
+
+158/158 tests, les mêmes qu'avant : aucun fichier de test ne change, hors le
+bytecode du helper. Helper de 23 833 octets (23 062 avant, 743 sous la limite
+EIP-170), code hash
+`0x00f497d8e04ceac8ae4430fb0b09a92b890b5bd49526c3d11510987d9c7beeab`, mêmes
+trois entrées (800, 801, éponge). Runtime de `ZKNOX_falcon8` : 18 059 → 17 653
+octets. Les transactions sont mesurées sur Anvil (Cancun), helper froid à
+chaque appel, messages de 33 à 3 300 octets ; exécution = reçu − 21 000 −
+calldata.
+
+### Helper diagonal (ADR-016)
+- `pythonref/gen_keccak_diagonal.py` génère `test/f1600_zknox.hex`,
+  `pythonref/check_keccak_diagonal.py` le rejoue au mini-EVM. Le cœur vient du
+  générateur ML-DSA d'ETHDILITHIUM (`perf/dot-kernels`, 5490308), lui-même
+  issu de la PR #615 de pq-ratchets ; les attributions MIT sont en tête du
+  générateur.
+- Le vérifieur appelle l'entrée 800 : 25 mots d'une lane. L'absorption écrit
+  les lanes sans les répliquer, le sampler assemble quatre lanes par décalages.
+  `_f1600Resident`, `_absorbResident` et `_xorBlockResident` (entrée 801)
+  restent pour les tests.
+- `pythonref/gen_keccak_helper.py` reste le générateur du helper d'ADR-015.
+  Les commandes des entrées plus anciennes concernent les anciens helpers.
+
+### Normes par produits complémentaires
+- Avec H = 6144 et z centré, (H + z)(H − z) = H² − z². La norme part de n·H²
+  et retire les produits. H + z = (r + H) mod q s'obtient par un décalage et un
+  −q conditionnel, H − z par 2H − (H + z) : plus de repli sur |z|.
+- Les seize champs sont multipliés contre leurs huit paires renversées (trois
+  étapes de renversement au lieu de quatre). Le chiffre 7, en base 2³², de la
+  somme des deux produits est la somme cherchée : les chiffres plus bas
+  restent sous 14·12288², celui-ci sous 16·H².
+- `_s2NormWords(c, mots)` sert les deux tailles.
+- Sampler : la somme, sous 5q, est ramenée à (x + H) mod q par
+  j = ⌊11(⌊x/4096⌋ + 1)/32⌋ et un −q conditionnel ; x + H − jq reste dans
+  [2043, 14335].
+
+### Contrôles de plage
+- s2 et clé : `or(v, v + (2¹⁵ − q))` accumulé sur les mots, bit 15 de chaque
+  champ lu une fois après la boucle. Un champ ≥ q est signalé, retenues entre
+  champs comprises ; le sens du contrôle ne change pas.
+- Champs rejetés du sampler retirés par un seul masque ; lanes en reste d'un
+  bloc copiées par `mcopy`.
+
+### Vérifié à l'intégration
+- Helper et sources NTT (`ZKNOX_NTT_falcon8.sol`, `ZKNOX_NTT_falcon_fused.sol`)
+  régénérés à l'octet près depuis leurs générateurs.
+- Mini-EVM : 1 666 états par entrée, dont les 1 600 états à un bit, et 287
+  longueurs SHAKE256.
+- Identités arithmétiques rejouées par un calcul indépendant : plage exacte
+  sur les 65 536 valeurs d'un champ, réduction sur [0, 5q), 65 536 motifs de
+  rejet, bornes de retenue.
+- Cœurs comparés à ceux du commit précédent, à la norme exacte : 2 000 tirages
+  par taille, 640 cas hors plage (s2 et clé), entrées saturées. Test non
+  livré, il demande les deux arbres côte à côte.
+- 100 KAT rejoués en transactions : reçus identiques à ceux du tableau, avec
+  pour chaque KAT un bit du message inversé, un coefficient de s2 hors plage
+  et un coefficient de clé hors plage rejetés.
+
+### Limites
+- Le cœur diagonal est du code tiers. Sa preuve symbolique (vérifieur de
+  pq-ratchets) n'a pas été rejouée ici.
+- Le sampler ne lit pas en groupe court les lanes qu'un bloc laisse en reste :
+  une permutation de plus que la définition quand la sortie s'y termine
+  (probabilité 2^-54,6 en 512, 2^-32,4 en 1024). C'était déjà le cas avant ce
+  changement.
+- Nouveau helper, nouveau code hash : helper et vérifieur se déploient
+  ensemble.
+
 ## [unreleased] — 2026-12-09 — Falcon-1024 sur le helper à copies valides en haut du mot — 845 839 → 767 605
 
 ### Measured
