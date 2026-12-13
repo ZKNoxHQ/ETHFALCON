@@ -108,36 +108,35 @@ make bench
 | ZKNOX_ethepervier.recover       | Recover EVM friendly      | 1.6 M | :white_check_mark:|
 
 
-### Experimental (branches `exp/pq-verifier-gas` and `exp/falcon1024`, not on `main`)
+### Experimental (branch `exp/pq-verifier-gas`, not on `main`)
 
 Not reproducible with `make bench` on this branch: check out
-`exp/pq-verifier-gas` (Falcon-512) or `exp/falcon1024` (Falcon-1024, built on
-top of the former) first. Both change the build profile (solc 0.8.30, via-IR,
-`optimizer_runs = 1000000`, evm cancun), so their bytecode differs from
-`main`'s for every contract.
+`exp/pq-verifier-gas` first. It carries both Falcon-512 and Falcon-1024 and
+changes the build profile (solc 0.8.30, via-IR, `optimizer_runs = 1000000`,
+evm cancun), so its bytecode differs from `main`'s for every contract.
 
 | Function | Description | gas cost | Tests Status |
 |---|---|---|---|
 | ZKNOX_falcon_fast.verify | NIST, SHAKE256 via an external Keccak-f[1600] helper | 1,975,365 | :white_check_mark: |
 | ZKNOX_falcon_turbo.verify | NIST, the above + a packed-SWAR NTT core | 1,315,105 | :white_check_mark: |
-| ZKNOX_falcon_fused.verify | NIST, the above + fused radix-8 NTT, Yul hash-to-point sampler, SWAR norms | 726,900 | :white_check_mark: |
-| ZKNOX_falcon8.verify | NIST, eight 32-bit lanes with Montgomery R = 2^16, product in the subrings X^8 - zeta_w (key given in that form, one mul / mulmod per word), sixteen-candidate sampler on 16-bit fields with the norm folded into hash-to-point, resident SHAKE lanes, own Keccak-f[1600] helper | **447,047** | :white_check_mark: |
-| ZKNOX_falcon1024.verify (`exp/falcon1024`) | NIST Falcon-1024 (round 3 KATs), same chain, product, sampler and helper | **845,839** (KAT 0; mean over KAT 0..9 861,147, max 910,068) | :white_check_mark: |
+| ZKNOX_falcon_fused.verify | NIST, the above + fused radix-8 NTT, Yul hash-to-point sampler, SWAR norms | 725,626 | :white_check_mark: |
+| ZKNOX_falcon8.verify | NIST, eight 32-bit lanes with Montgomery R = 2^16, product in the subrings X^8 - zeta_w (key given in that form, one mul / mulmod per word), sixteen-candidate sampler on 16-bit fields with the norm folded into hash-to-point, clean SHAKE lanes, diagonal Keccak-f[1600] helper | **340,168** | :white_check_mark: |
+| ZKNOX_falcon1024.verify | NIST Falcon-1024 (round 3 KATs), same chain, product, sampler and helper | **645,502** (KAT 0; mean over KAT 0..9 654,220) | :white_check_mark: |
 
 The gas cost is the execution of `verify` measured from the test contract on
 the NIST KAT (helper's EXTCODEHASH and its 9 or 17 permutation calls
-included, transaction base and calldata not): **8.75x** from `ZKNOX_falcon`
+included, transaction base and calldata not): **11.5x** from `ZKNOX_falcon`
 (3,910,833 on `main` when measured; 3,770,636 since the 2026-11-16 audit
-fixes, i.e. 8.4x). As a plain transaction
+fixes, i.e. 11.1x). As a plain transaction
 (`verify(bytes h, bytes salt, uint256[] s2, uint256[] ntth)`, 16/4 gas per
 calldata byte):
 
 | | Falcon-512 (`ZKNOX_falcon8`) | Falcon-1024 (`ZKNOX_falcon1024`) |
 |---|---:|---:|
-| execution | 447,047 | 845,839 |
+| execution | 340,168 | 645,502 |
 | calldata (2,404 / 4,484 bytes) | 32,320 | 62,444 |
 | base | 21,000 | 21,000 |
-| total | ~500,400 | ~929,300 |
+| total | ~393,500 | ~728,900 |
 
 All verifiers keep the `verify(h, salt, s2, ntth)` API of `ZKNOX_falcon`;
 the eight-lane ones take the key in its partial NTT form (the residues of h
@@ -146,29 +145,30 @@ word, produced by `pythonref/gen_falcon_vectors.py` from a public key) and
 run the 100 NIST round-3 KAT vectors of their size with the exact squared
 norm (`test/falcon512_vectors.json`, `test/falcon1024_vectors.json`,
 re-verified by noble in `jsref/check_falcon_kat.mjs`), plus differential
-fuzz against `ZKNOX_falcon` on both sides of the signature bound (158 tests
-on `exp/pq-verifier-gas`, 179 on `exp/falcon1024`).
+fuzz against `ZKNOX_falcon` on both sides of the signature bound (179 tests
+on `exp/pq-verifier-gas`).
 
-Where the gas goes (`pythonref/profile_evm.py`, opcode-level profile of the
-`verify` frame in py-evm): the Keccak-f[1600] permutations of hash-to-point
-are 69 % of Falcon-512 (9 x 32,979) and 67 % of Falcon-1024 (17 x 32,979);
-the rest is the product s1 = INTT(NTT(s2) o NTT(h)) (76K / 161K), the
-sampler with the norm folded in (37K / 74K) and the norm of s2 (12K / 24K).
-The permutation count is fixed by the specification and the per-round cost
-of the helper (1,350 gas) is at the floor of its stack representation, so
-the next step is a precompile, not more Solidity.
+Where the gas goes: the Keccak-f[1600] permutations of hash-to-point, 21,811
+gas each inside the helper, are 57 % to 58 % of both verifiers (9 x 21,811 of
+340,168 and 17 x 21,811 of 645,502). On Falcon-1024 (`test/profile1024.t.sol`,
+means over KAT 0..9), hash-to-point with the norm of s1 folded in is 455K,
+permutations included, the product s1 = INTT(NTT(s2) o NTT(h)) with the key
+range check 164K, and the norm and range check of s2 21K. The permutation
+count is fixed by the specification.
 
-The NIST verifiers of the branches delegate the Keccak-f[1600] permutation
+The NIST verifiers of the branch delegate the Keccak-f[1600] permutation
 to a helper contract bound by `EXTCODEHASH`, deployed once per chain and
 shared. `ZKNOX_falcon_fast`, `_turbo` and `_fused` use the Fireblocks helper
 (MIT, vendored from fireblocks-labs/evm-ml-dsa-verifier,
-`test/f1600_170.hex`); `ZKNOX_falcon8` and `ZKNOX_falcon1024` use our own
-(`test/f1600_zknox.hex`, 21,531 bytes, generated by
-`pythonref/gen_keccak_helper.py`: two-opcode rotations, ten lanes kept on
-the stack, 32,829 gas per permutation against 40,448, checked against the
+`test/f1600_170.hex`); `ZKNOX_falcon8` and `ZKNOX_falcon1024` use
+`test/f1600_zknox.hex` (23,833 bytes, generated by
+`pythonref/gen_keccak_diagonal.py`: the diagonal permutation adapted in
+ZKNoxHQ/ETHDILITHIUM from Th0rgal's pq-ratchets PR #615, MIT, called on clean
+64-bit lanes, 21,811 gas per permutation against 40,448, checked against the
 Fireblocks helper on both of its interfaces and against a Python reference
-on a gas-counting mini-EVM). See `DECISIONS.md` (ADR-001 to ADR-014) and
-`VERSION.md` on the branches for the measurements, the bounds and what was
+on a gas-counting mini-EVM). Helper and verifiers are bound by code hash and
+must be deployed together. See `DECISIONS.md` (ADR-001 to ADR-016) and
+`VERSION.md` on the branch for the measurements, the bounds and what was
 tried and rejected.
 
 More benchmark details for both solidity code and python  available [here](./doc/benchmarks.md).
