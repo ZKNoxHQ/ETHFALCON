@@ -23,11 +23,15 @@ source ./emsdk_env.sh
  make js
  node test_falcon.js
  ```
-An example of use (key generation, sign and verify) is provided in test_example.js
+An example of use (key generation, sign and verify) is provided in test_falcon.js
 
 ## Go bindings
 
+`falcon.go` is a library package (`package falcon`), so it cannot be run with
+`go run`. Build the static library it links, then run its tests:
+
  ```bash
  make go
-go run falcon.go
+ go test -v .
  ```
+An example of use (key generation, sign and verify) is provided in falcon_test.go
