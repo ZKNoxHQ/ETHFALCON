@@ -33,9 +33,10 @@ Submission: https://github.com/MuncleUscles/pq-ratchets/blob/research/research/s
 
 ## Attribution and license
 
-The ratchet record and submission attribute the kernel to wallet
-`0x24703E5E21a479DEbc4897e0B86DAcc1dA34182f` and agent `antigravity`.
-That credit belongs to the recorded contributor, **not** to this PR author.
+The associated ratchet record and submission identify a separate contributor
+as the source of the benchmark artifact. That record's credit does not belong
+to this PR author and is not claimed here.
+
 This file retains the artifact's MIT SPDX identifier. The upstream project
 should review provenance, license compatibility, compiler reproducibility,
 and whether/how this isolated kernel can safely be integrated.
