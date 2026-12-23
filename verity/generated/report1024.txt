@@ -1,0 +1,19 @@
+tables: 27 sets of roots, combinations equal to three butterfly layers
+forward1024: 20577 bytes, 14000 instructions, peak stack 17
+  equal to the Verity functions on symbolic words: 14000 steps, 2944 distinct terms
+  forward: 256 recoveries, error * q in [802045381, 3694391966], window [201330687, 4294967296)
+  range of s2: 1362 gas, 640 bytes
+  norm of s2: 14069 gas, 6166 bytes
+  spread to lanes: 8028 gas, 3052 bytes
+  two radix-8 passes: 22667 gas, 10714 bytes
+inverse1024: 20136 bytes, 13683 instructions, peak stack 19
+  equal to the Verity functions on symbolic words: 26779 steps, 4864 distinct terms
+  layer7: 64 recoveries, error * q in [805371904, 1084332407], window [201330687, 4294967296)
+  product: 128 recoveries, error * q in [805371904, 3258445216], window [201330687, 4294967296)
+  inverse: 144 recoveries, error * q in [805371904, 2824509360], window [201330687, 4294967296)
+  final: 4 recoveries, error * q in [805371904, 1177274687], window [201330687, 4294967296)
+  range of the key: 1363 gas, 649 bytes
+  layer seven and products: 28371 gas, 11784 bytes
+  pass t = 8..32: 13054 gas, 5805 bytes
+  passes t = 64..256 (two of 16 groups): 1867 gas, 808 bytes
+  last layer and norm (one of 32 iterations): 994 gas, 1084 bytes

@@ -108,6 +108,7 @@ make bench
 | ZKNOX_falcon_fused.verify       | NIST, + fused radix-8 NTT, Yul sampler, SWAR norms (solc 0.8.30 via-IR, `optimizer_runs = 1000000`)       | 0.73M | :white_check_mark:|
 | ZKNOX_falcon8.verify       | NIST, + eight 32-bit lanes with Montgomery R = 2^16, product in the subrings X^8 - zeta_w (key given in that form, one mul / mulmod per word), sixteen-candidate sampler on 16-bit fields with the norm folded into hash-to-point, clean SHAKE lanes, diagonal Keccak-f[1600] helper (`test/f1600_zknox.hex`, `pythonref/gen_keccak_diagonal.py`)       | 0.34M | :white_check_mark:|
 | ZKNOX_falcon1024.verify       | NIST Falcon-1024 (round 3 KATs), same chain, product, sampler and helper       | 0.65M | :white_check_mark:|
+| ZKNOX_falcon1024_verity.verify       | NIST Falcon-1024, same interface and key format, on three generated kernels: hash-to-point on the packed Keccak-f[1600] core of ETHDILITHIUM, NTT and norms in fixed-point phase arithmetic, compared with Verity word functions ([verity/README.md](./verity/README.md))       | 0.53M | :white_check_mark:|
 | ZKNOX_ethfalcon.verify       | EVM Friendly      | 1.5 M | :white_check_mark:|
 | ZKNOX_epervier.verify       | Recover EVM friendly      | 1.6 M | :white_check_mark:|
 

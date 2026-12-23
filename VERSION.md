@@ -1,5 +1,60 @@
 # VERSION.md — changelog
 
+## [unreleased] — 2026-12-23 — Falcon-1024 sur trois noyaux générés, arithmétique en phase, fonctions de mots Verity — 645 502 → 528 592
+
+### Measured
+| | `ZKNOX_falcon1024` | `ZKNOX_falcon1024_verity` |
+|---|---:|---:|
+| `verify`, KAT 0 (`testBenchVerifyNIST1024`, `testBenchVerifyNIST1024Verity`) | 645 502 | **528 592** (−18,1 %) |
+| moyenne sur les KAT 0 à 9 | 654 220 | 530 565 |
+| 100 KAT NIST en transactions séparées, exécution moyenne | 908 075 | **756 291** (−16,7 %) |
+| les mêmes, reçu entier avec calldata | 1 017 462 | 865 678 |
+| création, helper ou noyau de hachage compris | 9 640 856 | 12 373 434 |
+
+Trace du KAT 0, comptes froids : `verify` 514 818, dont noyau hash-to-point
+368 399 (17 permutations), noyau direct 46 554, noyau inverse 89 402, hôte
+10 463 (7 800 pour les trois comptes froids). Les deux noyaux arithmétiques
+coûtent la même chose pour toute entrée. Profil par section
+(`pythonref/check_verity1024.py --profile`) : plage de s2 1 781, norme de s2
+14 073, passage des champs de 16 bits aux lanes 8 028, six couches 22 672 ;
+plage de la clé 1 782, septième couche et produits 28 371, couches t = 8 à 32
+13 054, couches t = 64 à 256 14 873, dernière couche avec le point haché et la
+norme 31 322.
+
+197/197 tests : les 179 d'avant, inchangés, 17 dans
+`test/falcon1024_verity.t.sol` et l'entrée de bench. Tailles : noyau
+hash-to-point 14 308 octets, noyau direct 20 577, noyau inverse 20 136, hôte
+1 468 ; données de création 43 023 octets (limite EIP-3860 : 49 152). Les
+transactions sont mesurées sur Anvil (Cancun) par
+`pythonref/bench_verity1024.py`, qui retrouve à l'unité les 908 075 et
+1 017 462 de l'entrée précédente.
+
+### Contenu (ADR-017)
+- `src/ZKNOX_falcon1024_verity.sol` : même `verify(bytes,bytes,uint256[],uint256[])`,
+  même sel, même forme de clé, même décision que `ZKNOX_falcon1024`, qui reste
+  en place comme référence. Le constructeur reçoit l'adresse du noyau
+  hash-to-point et les deux runtimes arithmétiques.
+- `test/h2p1024.hex` (`pythonref/gen_h2p1024.py`) : SHAKE256 sur le cœur
+  Keccak-f[1600] empaqueté d'ETHDILITHIUM V20, échantillonnage dans le noyau,
+  nombre de permutations de la définition.
+- `verity/` : émetteur Lean des deux noyaux arithmétiques (`Asm.lean`,
+  `Emit1024.lean`), 21 fonctions de mots Verity et 8 lemmes
+  (`Words1024.lean`), exécution symbolique des octets émis
+  (`Symbolic.lean`) et comparaison avec la composition des fonctions Verity
+  (`Check1024.lean`). Les runtimes ne sont écrits que si la comparaison passe.
+  `rebuild.sh` régénère tout, `test.sh` rejoue les contrôles.
+- `pythonref/model_verity1024.py`, `check_verity1024.py`,
+  `bench_verity1024.py` : modèle mot à mot, mini-EVM avec gas, mesure en
+  transactions.
+- `test/Benchmarks.t.sol` : `testBenchVerifyNIST1024Verity`. `README.md` : une
+  ligne du tableau.
+
+### Branche
+`falcon1024-verity`, partie de `exp/pq-verifier-gas` (78e591f). Lean 4.36.0,
+Verity épinglé à `ab64f5c457402b63f499b6b3a3fe78a5b9098239`, comme
+`mldsa-verity` d'ETHDILITHIUM (742604e), d'où viennent le cœur Keccak, le
+principe de l'arithmétique en phase et le découpage hôte / noyaux.
+
 ## [unreleased] — 2026-12-13 — Falcon-1024 sur le helper diagonal, norme de s2 commune aux deux tailles — 767 605 → 645 502
 
 ### Measured

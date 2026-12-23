@@ -685,3 +685,94 @@ chaque mot deux fois.
 - Le sampler reporte toujours les lanes en reste d'un bloc sans les lire en
   groupe court : une permutation de plus que la définition quand la sortie s'y
   termine (2^-54,6 en 512, 2^-32,4 en 1024). Ce comportement précède cet ADR.
+
+## ADR-017 — Falcon-1024 : noyaux générés hors solc, arithmétique en phase à virgule fixe, fonctions de mots Verity
+
+**Contexte**
+Après ADR-016, `ZKNOX_falcon1024.verify` coûte 645 502 gas (KAT 0) : environ
+455 000 pour le hash-to-point avec la norme de s1, 164 000 pour le produit,
+21 000 pour s2. La branche `mldsa-verity` d'ETHDILITHIUM (V22 pour ML-DSA-65,
+V23 pour 44 et 87, 742604e) a changé de construction pour ML-DSA : un hôte
+Solidity qui garde l'ABI, des noyaux sans état écrits directement en bytecode
+par un émetteur Lean, un cœur Keccak-f[1600] à sept mots d'état sur la pile
+(V20), une arithmétique modulaire en phase à virgule fixe, et des fonctions de
+mots écrites dans l'EDSL Verity de LFG Labs. Rien de cela n'existait pour
+Falcon. La demande est de porter ces améliorations à Falcon-1024 en utilisant
+Verity.
+
+**Décision**
+1. Un contrat à part, `ZKNOX_falcon1024_verity`, avec l'interface, le sel, la
+   forme de clé (sous-anneaux X⁸ − ζ, ADR-012) et la décision de
+   `ZKNOX_falcon1024`. Celui-ci reste en place et sert de référence
+   différentielle.
+2. Trois noyaux sans stockage ni appel externe. L'hôte pose un cadre de
+   8 192 octets et fait trois `STATICCALL`.
+   - Hash-to-point (`test/h2p1024.hex`, 14 308 octets) : absorption et
+     permutations sur le cœur V20, repris sans changement avec ses
+     attributions MIT, puis lecture des dix-sept lanes du taux en cinq groupes
+     de candidats de 16 bits, rejet au-dessus de 5q, flux écrit à rebours. Le
+     noyau ne permute que si un bloc est consommé et qu'il manque des
+     candidats.
+   - Direct (20 577 octets) : plage et norme de s2, six couches NTT en deux
+     passes radix-8.
+   - Inverse (20 136 octets) : plage de la clé, septième couche, produits
+     modulo X⁸ − ζ par `MUL` et `MULMOD` par 2²⁵⁶ − 1, NTT inverse, puis la
+     dernière couche fondue avec le facteur 1/128, le point haché et le
+     décalage H dans une seule somme de phases, et la norme.
+3. Arithmétique en phase pour q = 12289 sur huit lanes de 32 bits : un produit
+   par w est une multiplication du mot par ⌈2³² w / q⌉, les sommes de produits
+   sont des sommes de mots, et une récupération rend huit résidus par un
+   `MULMOD`. Elle est exacte quand l'erreur D d'une lane vérifie
+   (2¹⁴ − 1) q ≤ D < 2³². Un groupe radix-8 prend 22 produits par constantes
+   et 8 récupérations, sans réduction intermédiaire. Montgomery R = 2¹⁶
+   (ADR-005) n'est plus utilisé dans ces noyaux.
+4. Verity à deux endroits. Les 21 opérations de mots sont des fonctions de
+   `verity/Words1024.lean`, compilées en Yul par Verity (pin `ab64f5c`), avec
+   8 lemmes locaux. Le bytecode vient d'un émetteur Lean direct
+   (`Emit1024.lean`), comme `Direct87.lean` pour ML-DSA-87, qui borne D avant
+   chaque récupération. `Check1024.lean` exécute les octets émis sur des mots
+   symboliques et exige l'égalité, mot rendu par mot rendu, avec la
+   composition des fonctions Verity ; les runtimes ne sont écrits qu'à cette
+   condition, et les bornes sont recalculées depuis cette description.
+5. Le noyau hash-to-point est lié par code hash, comme les helpers (ADR-002).
+   Les deux noyaux arithmétiques sont créés par le constructeur à partir
+   d'octets passés en arguments et contrôlés par leur code hash : en littéraux
+   Solidity, le pipeline IR les stocke mot par mot et le code de création
+   atteint 49 642 octets, au-dessus de la limite EIP-3860.
+6. Un appel de noyau qui échoue fait échouer `verify`. Les noyaux n'ont pas de
+   `REVERT` : la seule cause est le manque de gas sous la règle des 63/64, et
+   une signature valide ne doit pas être rendue invalide par un plafond de
+   gas.
+
+**Conséquences**
+- `verify` 645 502 → 528 592 (KAT 0), 654 220 → 530 565 en moyenne sur dix
+  KAT ; 100 KAT en transactions, exécution moyenne 908 075 → 756 291. Dans la
+  trace du KAT 0 (514 818 gas), le noyau hash-to-point pèse 368 399, les deux
+  noyaux arithmétiques 135 956 et l'hôte 10 463.
+- Trois comptes de noyau touchés au lieu d'un helper : 5 200 gas d'accès froid
+  de plus par transaction, compris dans les chiffres. Création
+  12 373 434 gas contre 9 640 856.
+- Le nombre de permutations est celui de la définition : l'écart noté à la fin
+  d'ADR-016 (une permutation de plus avec probabilité 2^-32,4) ne concerne pas
+  ce noyau.
+- La comparaison avec les fonctions Verity est un programme lancé par
+  `lean --run`, pas une preuve vérifiée par le noyau Lean. Elle repose sur le
+  compilateur Verity, sur `Symbolic.lean` et sur la sémantique des opcodes qui
+  y est écrite. Elle est insensible à l'ordonnancement de la pile et de la
+  mémoire et à rien d'autre : `Mutate1024.lean` change un octet à la fois et
+  chaque changement doit être refusé (200 sur 200 par noyau).
+- Les bornes valent pour les entrées que les noyaux ne signalent pas (champs
+  de s2 et de la clé sous q). Hors plage les normes rendues sont quelconques,
+  le drapeau est non nul et l'hôte rejette.
+- La structure d'indices des passes est établie par les tests contre la
+  référence scalaire et contre `ZKNOX_falcon1024`, pas par la comparaison
+  Lean, qui la prend dans la description.
+- Le noyau hash-to-point est généré en Python et contrôlé par exécution
+  seulement (mini-EVM contre SHAKE256 sur 105 entrées, différentiel forge).
+  Son cœur est du code tiers sous MIT ; la preuve symbolique annoncée par ses
+  auteurs n'a pas été rejouée, comme pour ADR-016.
+- Deux chaînes d'outils de plus pour régénérer : Lean 4.36.0 par elan et le
+  dépôt Verity au pin. Les fichiers générés sont versionnés, `forge test` n'en
+  dépend pas.
+- Les noyaux utilisent `PUSH0` : Shanghai au minimum, le projet compile pour
+  Cancun.
