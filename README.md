@@ -96,7 +96,28 @@ The repo contains a solidity verifier and a python signer.
 
 ## BENCHMARKS
 
-The following benchmarks can be reproduced using 
+**NIST Falcon-512 and Falcon-1024 signatures verify in 326k and 515k execution gas on Ethereum.**
+
+Results from the [falcon1024-verity branch](https://github.com/ZKNoxHQ/ETHFALCON/tree/falcon1024-verity), which also carries the Falcon-512 verifier of `exp/pq-verifier-gas`.
+
+| Verifier | NIST category | Contract | Execution | Total transaction¹ |
+|:---|:---:|:---|---:|---:|
+| Falcon-512 | 1 | `ZKNOX_falcon8` | **326,442** | 379,962 |
+| Falcon-1024 | 5 | `ZKNOX_falcon1024_verity` | **514,818** | 598,262 |
+
+Execution figures show the cold execution gas of `verify(bytes,bytes,uint256[],uint256[])` for the first NIST round-3 KAT of each size (33-byte message), sent as a standalone transaction on Anvil with Cancun rules. Solidity 0.8.30, via IR, 1M optimizer runs. Longer messages add one Keccak-f[1600] permutation per 136 bytes. `make bench` on the branch calls the verifiers from a test contract and reports 340,168 and 528,592, caller included.
+
+Both verifiers keep the `verify(h, salt, s2, ntth)` interface of `ZKNOX_falcon` and pass the 100 NIST round-3 KAT of their size. Public keys are supplied through calldata, in a partial NTT form. No per-key storage or cache is required. SHAKE256 runs in helper contracts bound by code hash and deployed once per chain.
+
+¹ Receipt of the transaction: execution, 21,000 intrinsic gas and calldata (2,436 bytes for Falcon-512, 4,484 for Falcon-1024). The EIP-7623 floor is not reached.
+
+[Falcon-1024 kernels, measurements and Lean checks](https://github.com/ZKNoxHQ/ETHFALCON/blob/5574a4e16c782c0d00c3cd1cd8f865596a1b6fc2/verity/README.md) · [All verifiers of the branch](https://github.com/ZKNoxHQ/ETHFALCON/blob/5574a4e16c782c0d00c3cd1cd8f865596a1b6fc2/README.md#benchmarks) · [Measurement history](https://github.com/ZKNoxHQ/ETHFALCON/blob/5574a4e16c782c0d00c3cd1cd8f865596a1b6fc2/VERSION.md) · [Design decisions](https://github.com/ZKNoxHQ/ETHFALCON/blob/5574a4e16c782c0d00c3cd1cd8f865596a1b6fc2/DECISIONS.md)
+
+The Keccak-f[1600] cores are adapted from pq-ratchets contributions (PR #615 and PR #943, MIT) through [ZKNoxHQ/ETHDILITHIUM](https://github.com/ZKNoxHQ/ETHDILITHIUM). The generators on the branch carry the full attributions.
+
+### Main branch
+
+The contracts of `main` are measured using
 ```bash
 make bench
 ```
@@ -106,70 +127,6 @@ make bench
 | ZKNOX_falcon.verify       | NIST       | 3.8M | :white_check_mark:|
 | ZKNOX_ethfalcon.verify       | EVM Friendly      | 1.4 M | :white_check_mark:|
 | ZKNOX_ethepervier.recover       | Recover EVM friendly      | 1.6 M | :white_check_mark:|
-
-
-### Experimental (branch `exp/pq-verifier-gas`, not on `main`)
-
-Not reproducible with `make bench` on this branch: check out
-`exp/pq-verifier-gas` first. It carries both Falcon-512 and Falcon-1024 and
-changes the build profile (solc 0.8.30, via-IR, `optimizer_runs = 1000000`,
-evm cancun), so its bytecode differs from `main`'s for every contract.
-
-| Function | Description | gas cost | Tests Status |
-|---|---|---|---|
-| ZKNOX_falcon_fast.verify | NIST, SHAKE256 via an external Keccak-f[1600] helper | 1,975,365 | :white_check_mark: |
-| ZKNOX_falcon_turbo.verify | NIST, the above + a packed-SWAR NTT core | 1,315,105 | :white_check_mark: |
-| ZKNOX_falcon_fused.verify | NIST, the above + fused radix-8 NTT, Yul hash-to-point sampler, SWAR norms | 725,626 | :white_check_mark: |
-| ZKNOX_falcon8.verify | NIST, eight 32-bit lanes with Montgomery R = 2^16, product in the subrings X^8 - zeta_w (key given in that form, one mul / mulmod per word), sixteen-candidate sampler on 16-bit fields with the norm folded into hash-to-point, clean SHAKE lanes, diagonal Keccak-f[1600] helper | **340,168** | :white_check_mark: |
-| ZKNOX_falcon1024.verify | NIST Falcon-1024 (round 3 KATs), same chain, product, sampler and helper | **645,502** (KAT 0; mean over KAT 0..9 654,220) | :white_check_mark: |
-
-The gas cost is the execution of `verify` measured from the test contract on
-the NIST KAT (helper's EXTCODEHASH and its 9 or 17 permutation calls
-included, transaction base and calldata not): **11.5x** from `ZKNOX_falcon`
-(3,910,833 on `main` when measured; 3,770,636 since the 2026-11-16 audit
-fixes, i.e. 11.1x). As a plain transaction
-(`verify(bytes h, bytes salt, uint256[] s2, uint256[] ntth)`, 16/4 gas per
-calldata byte):
-
-| | Falcon-512 (`ZKNOX_falcon8`) | Falcon-1024 (`ZKNOX_falcon1024`) |
-|---|---:|---:|
-| execution | 340,168 | 645,502 |
-| calldata (2,404 / 4,484 bytes) | 32,320 | 62,444 |
-| base | 21,000 | 21,000 |
-| total | ~393,500 | ~728,900 |
-
-All verifiers keep the `verify(h, salt, s2, ntth)` API of `ZKNOX_falcon`;
-the eight-lane ones take the key in its partial NTT form (the residues of h
-mod X^8 - zeta_w after the aligned NTT layers, two residues interleaved per
-word, produced by `pythonref/gen_falcon_vectors.py` from a public key) and
-run the 100 NIST round-3 KAT vectors of their size with the exact squared
-norm (`test/falcon512_vectors.json`, `test/falcon1024_vectors.json`,
-re-verified by noble in `jsref/check_falcon_kat.mjs`), plus differential
-fuzz against `ZKNOX_falcon` on both sides of the signature bound (179 tests
-on `exp/pq-verifier-gas`).
-
-Where the gas goes: the Keccak-f[1600] permutations of hash-to-point, 21,811
-gas each inside the helper, are 57 % to 58 % of both verifiers (9 x 21,811 of
-340,168 and 17 x 21,811 of 645,502). On Falcon-1024 (`test/profile1024.t.sol`,
-means over KAT 0..9), hash-to-point with the norm of s1 folded in is 455K,
-permutations included, the product s1 = INTT(NTT(s2) o NTT(h)) with the key
-range check 164K, and the norm and range check of s2 21K. The permutation
-count is fixed by the specification.
-
-The NIST verifiers of the branch delegate the Keccak-f[1600] permutation
-to a helper contract bound by `EXTCODEHASH`, deployed once per chain and
-shared. `ZKNOX_falcon_fast`, `_turbo` and `_fused` use the Fireblocks helper
-(MIT, vendored from fireblocks-labs/evm-ml-dsa-verifier,
-`test/f1600_170.hex`); `ZKNOX_falcon8` and `ZKNOX_falcon1024` use
-`test/f1600_zknox.hex` (23,833 bytes, generated by
-`pythonref/gen_keccak_diagonal.py`: the diagonal permutation adapted in
-ZKNoxHQ/ETHDILITHIUM from Th0rgal's pq-ratchets PR #615, MIT, called on clean
-64-bit lanes, 21,811 gas per permutation against 41,373 for the Fireblocks one, checked against the
-Fireblocks helper on both of its interfaces and against a Python reference
-on a gas-counting mini-EVM). Helper and verifiers are bound by code hash and
-must be deployed together. See `DECISIONS.md` (ADR-001 to ADR-016) and
-`VERSION.md` on the branch for the measurements, the bounds and what was
-tried and rejected.
 
 More benchmark details for both solidity code and python  available [here](./doc/benchmarks.md).
 Those are measured on compacted polynomial representation. For decompressed/kats, add 900K to benchmarks.
