@@ -685,3 +685,29 @@ chaque mot deux fois.
 - Le sampler reporte toujours les lanes en reste d'un bloc sans les lire en
   groupe court : une permutation de plus que la définition quand la sortie s'y
   termine (2^-54,6 en 512, 2^-32,4 en 1024). Ce comportement précède cet ADR.
+
+## ADR-017 — SHAKE256 à quatre voies avec indice de 600 octets, clé dans le calldata ou préparée
+
+**Contexte**
+Après ADR-016 la chaîne de 8 ou 9 (512), 16 ou 17 (1024) permutations reste le
+premier poste. Une permutation à quatre états par mot existe dans ETHDILITHIUM,
+mais Falcon n'a qu'une seule chaîne SHAKE256 par signature : sans indice, rien
+ne s'exécute en parallèle.
+
+**Décision**
+1. L'appelant fournit trois états intermédiaires de la chaîne (600 octets). Le
+   helper `f1600x4_falcon` recalcule les quatre morceaux ensemble et compare
+   les 4 800 bits. Aucune hypothèse n'est ajoutée.
+2. Quatre contrats : `ZKNOX_falcon{512,1024}_shake4x` (clé dans le calldata,
+   rien de stocké) et `ZKNOX_falcon{512,1024}p_shake4x` (clé préparée dans un
+   contrat SSTORE2, avec K et zeta K). Les contrats existants ne changent pas.
+3. s2 est lu du calldata en champs de 12 bits. L'étalement, la norme, le
+   contrôle de plage et la première couche NTT sont une seule passe.
+4. Deux helpers, Osaka et Bogota (EIP-8024). Le constructeur lie l'un des deux
+   code hashes.
+
+**Conséquences**
+- Reçu moyen sur Osaka : 372 960 → 291 195 (calldata) et 275 331 (clé
+  préparée) en 512 ; 711 907 → 536 535 et 502 007 en 1024.
+- Nouveau format de signature et de clé, décrit dans `doc/falcon4x.md`.
+- Pas de preuve Lean ni d'audit. Marge EIP-170 du helper Osaka : 162 octets.

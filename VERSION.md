@@ -1,5 +1,19 @@
 # VERSION.md — changelog
 
+## [unreleased] — 2026-12-30 — Falcon-512 et Falcon-1024 avec SHAKE256 à quatre voies et indice
+
+Quatre vérificateurs ajoutés, contrats existants inchangés (ADR-017,
+`doc/falcon4x.md`). Reçu moyen, 100 clés, proxy ERC-1967 froid :
+
+| | avant | clé dans le calldata | clé préparée |
+|---|---:|---:|---:|
+| Falcon-512, Osaka | 372 960 | **291 195** | **275 331** |
+| Falcon-512, Bogota | 367 760 | **273 384** | **258 020** |
+| Falcon-1024, Osaka | 711 907 | **536 535** | **502 007** |
+| Falcon-1024, Bogota | 706 707 | **506 446** | **472 418** |
+
+188/188 tests, dont 9 nouveaux.
+
 ## [unreleased] — 2026-12-13 — Falcon-1024 sur le helper diagonal, norme de s2 commune aux deux tailles — 767 605 → 645 502
 
 ### Measured

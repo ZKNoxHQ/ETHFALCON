@@ -108,6 +108,8 @@ make bench
 | ZKNOX_falcon_fused.verify       | NIST, + fused radix-8 NTT, Yul sampler, SWAR norms (solc 0.8.30 via-IR, `optimizer_runs = 1000000`)       | 0.73M | :white_check_mark:|
 | ZKNOX_falcon8.verify       | NIST, + eight 32-bit lanes with Montgomery R = 2^16, product in the subrings X^8 - zeta_w (key given in that form, one mul / mulmod per word), sixteen-candidate sampler on 16-bit fields with the norm folded into hash-to-point, clean SHAKE lanes, diagonal Keccak-f[1600] helper (`test/f1600_zknox.hex`, `pythonref/gen_keccak_diagonal.py`)       | 0.34M | :white_check_mark:|
 | ZKNOX_falcon1024.verify       | NIST Falcon-1024 (round 3 KATs), same chain, product, sampler and helper       | 0.65M | :white_check_mark:|
+| ZKNOX_falcon512_shake4x.verify, ZKNOX_falcon512p_shake4x.verify       | NIST Falcon-512, SHAKE256 checked by a four-way Keccak-f[1600] with a 600-byte hint, key in the calldata or prepared in a contract: [doc/falcon4x.md](./doc/falcon4x.md)       | 0.23M | :white_check_mark:|
+| ZKNOX_falcon1024_shake4x.verify, ZKNOX_falcon1024p_shake4x.verify       | NIST Falcon-1024, the same       | 0.45M | :white_check_mark:|
 | ZKNOX_ethfalcon.verify       | EVM Friendly      | 1.5 M | :white_check_mark:|
 | ZKNOX_epervier.verify       | Recover EVM friendly      | 1.6 M | :white_check_mark:|
 
