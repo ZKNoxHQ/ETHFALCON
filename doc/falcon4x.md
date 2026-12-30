@@ -7,7 +7,7 @@ Four verifiers for NIST round 3 Falcon (SHAKE256(salt || message), 40-byte salt)
 | Falcon-512 | `ZKNOX_falcon512_shake4x` | `ZKNOX_falcon512p_shake4x` |
 | Falcon-1024 | `ZKNOX_falcon1024_shake4x` | `ZKNOX_falcon1024p_shake4x` |
 
-Experimental: tested, not audited, not proved in Lean.
+Experimental: tested, not audited. The four bytecodes and both helpers are proved in Lean against the specification of Falcon: [lean/README.md](../lean/README.md) says what is proved and what is not.
 
 ## Gas
 

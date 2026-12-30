@@ -1,0 +1,21 @@
+{
+ "version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages": [
+  {
+   "url": "https://github.com/ZKNoxHQ/ETHDILITHIUM.git",
+   "type": "git",
+   "subDir": "lean",
+   "scope": "",
+   "rev": "eb194b8ab6852992c1366ec3ea0b7cc5a8614007",
+   "name": "mldsa",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "eb194b8ab6852992c1366ec3ea0b7cc5a8614007",
+   "inherited": false,
+   "configFile": "lakefile.toml"
+  }
+ ],
+ "name": "falcon4x",
+ "lakeDir": ".lake",
+ "fixedToolchain": false
+}

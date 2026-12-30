@@ -1,0 +1,14 @@
+name = "falcon4x"
+version = "1.0.0"
+defaultTargets = ["Falcon4x"]
+
+[[require]]
+name = "mldsa"
+git = "https://github.com/ZKNoxHQ/ETHDILITHIUM.git"
+rev = "eb194b8ab6852992c1366ec3ea0b7cc5a8614007"
+subDir = "lean"
+
+[[lean_lib]]
+name = "Falcon4x"
+globs = ["Falcon4x.+"]
+leanOptions = {maxRecDepth = 200000, maxHeartbeats = 2000000, backward.isDefEq.lazyWhnfCore = false, autoImplicit = false, relaxedAutoImplicit = false, linter.deprecated = false, linter.unusedSimpArgs = false, linter.unusedVariables = false}
