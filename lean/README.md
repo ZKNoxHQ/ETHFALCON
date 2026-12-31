@@ -1,4 +1,9 @@
-# Lean proofs of the Falcon verifiers with a hinted four-way SHAKE256
+# Lean proofs of the Falcon verifiers
+
+Two libraries: `Falcon4x`, the four verifiers with a hinted four-way SHAKE256, and `Falcon1024`, the verifier without a hint
+`ZKNOX_falcon1024` ([below](#zknox_falcon1024-without-a-hint)).
+
+# The hinted four-way verifiers
 
 What is proved here speaks of the **deployed bytecode**, from the first instruction to the RETURN, for the four contracts of
 [doc/falcon4x.md](../doc/falcon4x.md) and both of their helpers:
@@ -72,3 +77,51 @@ files, and runs the specification on the 200 known answers of NIST. `lakefile.to
 is needed is built too. `MLDSA=<clone>/lean ./check.sh` uses a clone that is already built.
 
 `HVx0` to `HVx3` and `HVg0` to `HVg3` need up to 8 GB of memory each, so the script builds them one at a time.
+
+`ONLY=falcon4x ./check.sh` and `ONLY=falcon1024 ./check.sh` check one of the two libraries.
+
+# ZKNOX_falcon1024, without a hint
+
+The runtime bytecode of [`src/ZKNOX_falcon1024.sol`](../src/ZKNOX_falcon1024.sol) (20,829 bytes with its metadata) and that of its Keccak helper
+`test/f1600_zknox.hex` (23,833 bytes), from the first instruction to the RETURN:
+
+    verify(bytes h, bytes salt, uint256[] s2, uint256[] ntth) returns (bool)
+
+Here `h` is the message; `ntth` is the key, the residues of the public polynomial modulo the X^8 - z.
+
+## The theorems
+
+In `Falcon1024/Final.lean` unless said otherwise. The calldata is well formed (`Frm`, `Arg`, `ArrE`), its size is under 2^32 bytes, the salt has
+40 bytes, s2 and the key 64 words.
+
+- **`verify_iff`**: it returns true if and only if the 2,048 fields are below q and `Spec.Verify 1024` accepts. For every length of
+  the message, and without any hypothesis on the number of draws: this contract squeezes as many blocks as it needs.
+- **`verify_false`**: it returns false if and only if a field is not below q, or the point exists and the norm is above the bound.
+- `verify_never`: the case that is left, a SHAKE256 stream that never gives 1,024 candidates. The run does not end, whatever the number of steps:
+  on a chain it is out of gas. No such input is known.
+- `verify_len`, `verify_hash`: another length of the salt, of s2 or of the key, or another code hash at the address of the helper: a revert.
+- **`complete`** (`Wit.lean`): for every h, every salt of 40 bytes, every message under 2^31 bytes and every s2 in [-6144, 6144], the calldata that
+  the ABI makes is accepted if and only if Falcon-1024 accepts.
+- **`accepts`, `refuses`** (`Vac.lean`): a call that returns true and a call that returns false, with no hypothesis left.
+- `hash_code` (`KHash.lean`): the constant `F1600_CODEHASH` is the Keccak-256 of the code of the helper that these proofs run.
+- `World.perm`: that code answers Keccak-f[1600]. Nothing is assumed on Keccak.
+- `jd_verifier`, `jd_helper` (`Jd.lean`): the jump destinations are valid ones for the EVM.
+
+`Spec.Verify` is the same as above, and the axioms too.
+
+## What is not proved
+
+- The decoding of the compressed signature and of the public key of NIST: the contract reads words of 16 fields of 16 bits. `Kat.lean` does it on
+  the 100 known answers, as a run and not as a theorem.
+- The constructor, which refuses a helper with another code hash. The theorems ask that the immutable is the address of an account with the code of the helper.
+- Malformed calldata, and a call with value.
+- Gas, and the limit of 1,024 stack words. The security of Falcon itself.
+
+## Files
+
+- The arithmetic: `CutC`, `RunC`, `ChkC`, `ArithC`, `A*`, `NormA` (certificates, on the symbolic executor of `Falcon4x`). `NormS`, `NormL`: the norm of s2.
+- SHAKE256 and the hash to a point: `Abs*` (the message, any length), `Smp*` (the loop on the blocks, with no bound). `CoreV`: the three together.
+- The helper: `K*`. Its hash: `KHash*`.
+- From the calldata to the answer: `Fr*`, `Ent`, `Ends`, `Final`, `Wit`, `Vac`.
+
+`KHash0` to `KHash3` take a few minutes each: 176 permutations by the kernel.
