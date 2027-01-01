@@ -19,6 +19,7 @@ import {ZKNOX_falcon1024} from "../src/ZKNOX_falcon1024.sol";
 import {falconNTT1024, falconINTT1024, falconProduct1024} from "../src/ZKNOX_NTT_falcon1024.sol";
 import {_s2NormCompact1024} from "../src/ZKNOX_falcon1024_core.sol";
 import {hashToPointNormS1c} from "../src/ZKNOX_falcon_core8.sol";
+import {ZKNOX_falcon1024_verity} from "../src/ZKNOX_falcon1024_verity.sol";
 
 /// Falcon-1024 parts behind external calls, so that each measure starts on fresh memory
 contract Bench1024Parts {
@@ -60,6 +61,7 @@ contract Benchmark is Test {
     ZKNOX_falcon_fused falconFused;
     ZKNOX_falcon8 falcon8;
     ZKNOX_falcon1024 falcon1024;
+    ZKNOX_falcon1024_verity falcon1024Verity;
     Bench1024Parts parts1024;
     address f1600Helper;
 
@@ -111,6 +113,21 @@ contract Benchmark is Test {
         falcon8 = new ZKNOX_falcon8(resident);
         falcon1024 = new ZKNOX_falcon1024(resident);
         parts1024 = new Bench1024Parts(resident);
+
+        // Falcon-1024 on the generated kernels: the hash-to-point kernel is deployed, the two
+        // arithmetic runtimes are given to the constructor (verity/README.md)
+        cmds[1] = "test/h2p1024.hex";
+        runtime = vm.ffi(cmds);
+        initCode = abi.encodePacked(hex"61", uint16(runtime.length), hex"8061000b5f395ff3", runtime);
+        address h2p;
+        assembly {
+            h2p := create(0, add(initCode, 32), mload(initCode))
+        }
+        require(h2p != address(0), "h2p1024: CREATE failed");
+        cmds[1] = "verity/generated/forward1024.hex";
+        bytes memory forward = vm.ffi(cmds);
+        cmds[1] = "verity/generated/inverse1024.hex";
+        falcon1024Verity = new ZKNOX_falcon1024_verity(h2p, forward, vm.ffi(cmds));
     }
 
     // ---- Falcon-1024 (NIST round-3 KAT vectors, test/falcon1024_vectors.json) --------
@@ -140,6 +157,20 @@ contract Benchmark is Test {
             if (k == 0) console.log("Verify NIST-1024 8-LANE cost (KAT 0):", g);
         }
         console.log("Verify NIST-1024 8-LANE cost (mean KAT 0..9):", total / 10);
+    }
+
+    function testBenchVerifyNIST1024Verity() public view {
+        uint256 total;
+        for (uint256 k = 0; k < 10; k++) {
+            (bytes memory m, bytes memory salt, uint256[] memory s2, uint256[] memory ntth) = _kat1024(k);
+            uint256 g = gasleft();
+            bool ok = falcon1024Verity.verify(m, salt, s2, ntth);
+            g -= gasleft();
+            assertTrue(ok);
+            total += g;
+            if (k == 0) console.log("Verify NIST-1024 VERITY cost (KAT 0):", g);
+        }
+        console.log("Verify NIST-1024 VERITY cost (mean KAT 0..9):", total / 10);
     }
 
     function testBenchFalcon1024Parts() public view {
