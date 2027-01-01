@@ -711,3 +711,30 @@ ne s'exécute en parallèle.
   préparée) en 512 ; 711 907 → 536 535 et 502 007 en 1024.
 - Nouveau format de signature et de clé, décrit dans `doc/falcon4x.md`.
 - Pas de preuve Lean ni d'audit. Marge EIP-170 du helper Osaka : 162 octets.
+
+## ADR-018 — Falcon-512 sans indice sur deux noyaux générés
+
+**Contexte**
+`ZKNOX_falcon8` paie un appel par permutation et un sampler en Solidity, puis
+une arithmétique de Montgomery à une réduction par produit. ADR-017 a réduit le
+coût de la chaîne SHAKE256 au prix de 600 octets d'indice dans la signature.
+Il manquait la même chose sans rien demander à l'appelant.
+
+**Décision**
+1. Deux programmes EVM sans stockage, générés en Python : `h2p512.hex`
+   (absorption, permutations et rejet, un seul appel) et
+   `falcon512_kernel.hex` (NTT, produit, NTT inverse, normes et contrôles de
+   plage, sans branchement). Ils reprennent pour n = 512 la construction de
+   ceux de la branche `falcon1024-verity`.
+2. Un contrat hôte `ZKNOX_falcon512` qui contrôle les longueurs et fait deux
+   appels. Le constructeur lie les deux code hashes.
+3. La clé et la signature sont celles de `ZKNOX_falcon512_shake4x`, sans les
+   600 octets de l'indice.
+4. Un appel de noyau qui échoue provoque un revert, jamais un refus.
+
+**Conséquences**
+- Reçu moyen sur Osaka : 372 960 → 306 739, contre 291 195 avec l'indice.
+- Trois bytecodes à déployer au lieu de deux. Marge EIP-170 du noyau
+  arithmétique : 320 octets.
+- Le bytecode des trois programmes est prouvé en Lean contre la spécification
+  de Falcon (`lean/README.md`). Pas d'audit.

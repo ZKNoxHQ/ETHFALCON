@@ -1,5 +1,19 @@
 # VERSION.md — changelog
 
+## [unreleased] — 2027-01-01 — Falcon-512 sans indice sur deux noyaux générés, prouvé en Lean — 372 960 → 306 739
+
+Un vérificateur ajouté, `ZKNOX_falcon512`, contrats existants inchangés
+(ADR-018, `doc/falcon512.md`). Reçu moyen, 100 clés, proxy ERC-1967 froid :
+
+| | `ZKNOX_falcon8` | `ZKNOX_falcon512` |
+|---|---:|---:|
+| Osaka | 372 960 | **306 739** (−17,8 %) |
+| Bogota | 367 760 | **301 939** (−17,9 %) |
+| appel direct, moyenne des KAT 0 à 9 | | 269 184 |
+
+195/195 tests, dont 7 nouveaux. Preuve Lean du bytecode du contrat et des
+deux noyaux, `lean/Falcon512`.
+
 ## [unreleased] — 2026-12-30 — Falcon-512 et Falcon-1024 avec SHAKE256 à quatre voies et indice
 
 Quatre vérificateurs ajoutés, contrats existants inchangés (ADR-017,
