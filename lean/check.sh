@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 # Builds the proofs and checks their axioms, the bytecodes and the known answers. From lean/, after `forge build` in ..
 # MLDSA=<clone of ETHDILITHIUM>/lean uses a clone that is already built.
-# ONLY=falcon4x, ONLY=falcon1024 or ONLY=falcon512 checks one of the three libraries (the four hinted verifiers, ZKNOX_falcon1024, ZKNOX_falcon512).
+# ONLY=falcon4x, falcon1024, falcon512 or falcon1024v checks one of the four libraries (the four hinted verifiers, ZKNOX_falcon1024,
+# ZKNOX_falcon512, ZKNOX_falcon1024_verity).
 # KAT_STEP=k runs one known answer out of k, from KAT_FIRST; all of them by default (about 20 minutes).
 set -e
 cd "$(dirname "$0")"
@@ -41,5 +42,18 @@ echo "== bytecodes and hashes of the kernels"
 for t in img h2p host khash; do python3 -I tools/f512_$t.py --check; done
 echo "== known answers of NIST"; python3 -I tools/kat_check.py ../test
 $L env lean --run Falcon512/V/Kat.lean ../test/falcon4x_vectors.json ../test/falcon512_vectors.json "${KAT_STEP:-1}" "${KAT_FIRST:-0}"
+fi
+if [ "${ONLY:-falcon1024v}" = falcon1024v ]; then
+echo "== build, ZKNOX_falcon1024_verity"; $L build Falcon1024v
+echo "== axioms"; $L env lean Audit1024v.lean
+echo "== words that must not appear"
+if grep -rnwE "sorry|native_decide|bv_decide|axiom" Falcon1024v; then echo "found"; exit 1; fi
+echo "== bytecodes and hashes"
+for t in img h2p host khash; do python3 -I tools/f1024v_$t.py --check; done
+# the specification and the reading of the fields are those of ZKNOX_falcon1024: the same run
+if [ -n "$ONLY" ]; then
+echo "== known answers of NIST"; python3 -I tools/f1024_kat.py ../test
+$L env lean --run Falcon1024/Kat.lean ../test/falcon1024_vectors.json "${KAT_STEP:-1}" "${KAT_FIRST:-0}"
+fi
 fi
 echo "OK"

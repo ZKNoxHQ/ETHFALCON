@@ -808,6 +808,9 @@ Verity.
 - Le nombre de permutations est celui de la définition : l'écart noté à la fin
   d'ADR-016 (une permutation de plus avec probabilité 2^-32,4) ne concerne pas
   ce noyau.
+- Depuis le 2027-01-01, le bytecode des quatre programmes est prouvé en Lean
+  contre la spécification de Falcon (`lean/Falcon1024v`, `lean/README.md`). Les
+  quatre points qui suivent décrivent les contrôles propres à `verity/`.
 - La comparaison avec les fonctions Verity est un programme lancé par
   `lean --run`, pas une preuve vérifiée par le noyau Lean. Elle repose sur le
   compilateur Verity, sur `Symbolic.lean` et sur la sémantique des opcodes qui

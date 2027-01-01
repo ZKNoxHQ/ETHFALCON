@@ -1,5 +1,21 @@
 # VERSION.md — changelog
 
+## [unreleased] — 2027-01-01 — Preuve Lean de `ZKNOX_falcon1024_verity` (528 592 gas)
+
+Réunit `falcon1024-verity` et `falcon512-lean`. Aucun contrat ni noyau modifié,
+gas inchangé. `lean/Falcon1024v` prouve le bytecode du contrat et de ses trois
+noyaux, de la première instruction au RETURN ou au REVERT :
+- `verify_iff` : `verify` rend vrai si et seulement si les champs sont sous q et
+  Falcon-1024 accepte la signature, pour toute longueur de message, sans
+  hypothèse sur Keccak ;
+- `verify_false`, `verify_rev`, `verify_len`, `verify_hash` : les autres issues ;
+- `same` : même réponse que `ZKNOX_falcon1024` sur le même calldata ;
+- `pin_*` : les trois empreintes de `ZKNOX_falcon1024_verity_kernels.sol` sont
+  celles des octets prouvés.
+
+Axiomes : `propext`, `Classical.choice`, `Quot.sound`. Ce qui reste ouvert
+(constructeur, gas, calldata mal formé, décodage NIST) est dans `lean/README.md`.
+
 ## [unreleased] — 2027-01-01 — Falcon-512 sans indice sur deux noyaux générés, prouvé en Lean — 372 960 → 306 739
 
 Un vérificateur ajouté, `ZKNOX_falcon512`, contrats existants inchangés

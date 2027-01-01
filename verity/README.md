@@ -101,6 +101,8 @@ It checks the code hash of the first and creates the two others, whose code hash
 
 ## Limits
 
+The list below is that of the checks of this directory. The bytecode of the contract and of its three kernels is now proved against the specification of Falcon-1024 by the Lean kernel, without the emitter, the Verity functions or this comparison: [lean/README.md](../lean/README.md#zknox_falcon1024_verity-without-a-hint). That proof covers the first four points, for the three programs as they are committed.
+
 - The comparison with the Verity functions is a program run by `lean --run`. It relies on the Verity compiler, on `Symbolic.lean` and on the opcode semantics written there. It is not a proof checked by the Lean kernel. The eight lemmas are.
 - The bounds hold for inputs that the kernels do not flag: fields of s2 and of the key below q. For other inputs the kernels return arbitrary norms with a nonzero flag, and the host rejects.
 - The index structure of the passes (which words enter which group with which roots) is established by the tests against the scalar reference and against `ZKNOX_falcon1024`, not by the Lean comparison, which takes that structure from the description.

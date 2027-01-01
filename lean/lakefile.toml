@@ -22,3 +22,8 @@ leanOptions = {maxRecDepth = 200000, maxHeartbeats = 2000000, backward.isDefEq.l
 name = "Falcon512"
 globs = ["Falcon512.+"]
 leanOptions = {maxRecDepth = 200000, maxHeartbeats = 2000000, backward.isDefEq.lazyWhnfCore = false, autoImplicit = false, relaxedAutoImplicit = false, linter.deprecated = false, linter.unusedSimpArgs = false, linter.unusedVariables = false}
+
+[[lean_lib]]
+name = "Falcon1024v"
+globs = ["Falcon1024v.+"]
+leanOptions = {maxRecDepth = 200000, maxHeartbeats = 2000000, backward.isDefEq.lazyWhnfCore = false, autoImplicit = false, relaxedAutoImplicit = false, linter.deprecated = false, linter.unusedSimpArgs = false, linter.unusedVariables = false}
