@@ -1,7 +1,8 @@
 # Lean proofs of the Falcon verifiers
 
-Two libraries: `Falcon4x`, the four verifiers with a hinted four-way SHAKE256, and `Falcon1024`, the verifier without a hint
-`ZKNOX_falcon1024` ([below](#zknox_falcon1024-without-a-hint)).
+Three libraries: `Falcon4x`, the four verifiers with a hinted four-way SHAKE256, `Falcon1024`, the verifier without a hint
+`ZKNOX_falcon1024` ([below](#zknox_falcon1024-without-a-hint)), and `Falcon512`, the verifier without a hint `ZKNOX_falcon512`
+([at the end](#zknox_falcon512-without-a-hint)).
 
 # The hinted four-way verifiers
 
@@ -78,7 +79,7 @@ is needed is built too. `MLDSA=<clone>/lean ./check.sh` uses a clone that is alr
 
 `HVx0` to `HVx3` and `HVg0` to `HVg3` need up to 8 GB of memory each, so the script builds them one at a time.
 
-`ONLY=falcon4x ./check.sh` and `ONLY=falcon1024 ./check.sh` check one of the two libraries.
+`ONLY=falcon4x ./check.sh`, `ONLY=falcon1024 ./check.sh` and `ONLY=falcon512 ./check.sh` check one of the three libraries.
 
 # ZKNOX_falcon1024, without a hint
 
@@ -125,3 +126,58 @@ In `Falcon1024/Final.lean` unless said otherwise. The calldata is well formed (`
 - From the calldata to the answer: `Fr*`, `Ent`, `Ends`, `Final`, `Wit`, `Vac`.
 
 `KHash0` to `KHash3` take a few minutes each: 176 permutations by the kernel.
+
+# ZKNOX_falcon512, without a hint
+
+The runtime bytecode of [`src/ZKNOX_falcon512.sol`](../src/ZKNOX_falcon512.sol) (5,150 bytes with its metadata) and those of its two kernels
+([doc/falcon512.md](../doc/falcon512.md)), `test/h2p512.hex` (14,308 bytes) and `test/falcon512_kernel.hex` (24,256 bytes), from the first
+instruction to the RETURN:
+
+    verify(bytes key, bytes32 digest, bytes signature) returns (bytes4)
+    verify(bytes key, bytes message, bytes signature) returns (bytes4)
+
+## The theorems
+
+In `Falcon512/V/Final.lean` unless said otherwise. The calldata is well formed (`Frm`, `Arg`), its size is under 2^32 bytes, the key has 896 bytes
+and the signature 808.
+
+- **`digest_iff`, `bytes_iff`**: each entry returns its selector if and only if the fields of s2 and of the key are in range (`Fields`) and
+  `Spec.Verify 512` accepts. For every length of the message (40 + the length under 2^32), and without any hypothesis on the number of draws.
+- **`digest_fail`, `bytes_fail`**: it returns `0xffffffff` if and only if the point exists, and a field is out of range or the norm is above
+  the bound.
+- `digest_rev`, `bytes_rev`: it reverts if and only if no point exists: a SHAKE256 stream that never gives 512 candidates below 5q. No such
+  input is known.
+- `digest_len`, `bytes_len`: with another length of the key or of the signature it returns `0xffffffff`.
+- **`complete`, `complete2`** (`V/Wit.lean`): for every h, every salt of 40 bytes, every digest (every message under 2^31 bytes) and every s2
+  in [-2047, 2047], the calldata that the ABI makes is accepted if and only if Falcon-512 accepts.
+- **`accepts`, `refuses`** (`V/Vac.lean`): calls that return the success word and one that returns `0xffffffff`, with no hypothesis left.
+- `H.h2p_point`, `H.h2p_never` (`H/Kern.lean`): the first kernel returns the point of algorithm 3 on every input of 40 bytes or more, and
+  its run does not end when there is none. Nothing is assumed on Keccak: `H` proves the 24 rounds from the code.
+- `kernel_run` (`Kern.lean`): the second kernel returns 1 if and only if the fields are in range and the norm is at most the bound.
+- `KH.H.hash_code`, `KH.K.hash_code` (`HashH.lean`, `HashK.lean`): the two constants of the constructor are the Keccak-256 of the codes of the kernels
+  that these proofs run.
+- `jd_verifier`, `jd_point`, `jd_kernel` (`V/Jd.lean`): the jump destinations are valid ones for the EVM.
+
+`Spec.Verify` is the same as above, and the axioms too.
+
+`World` (`V/Link.lean`) says what the contract finds around it: its two immutables are the addresses of accounts with the codes of the kernels; a call
+succeeds with the bytes that the run of this code returns, and fails when this run never ends, since it spends all its gas.
+
+## What is not proved
+
+- The decoding of the compressed signature of NIST: the contract reads s2 as fields of 12 bits. `V/Kat.lean` runs the specification on the 100
+  known answers, and `tools/kat_check.py` ties these vectors to the file of NIST; both are runs, not theorems.
+- `setKey`, and the constructor, which refuses kernels with other code hashes. The theorems ask that the immutables are the addresses of the kernels.
+- Gas. The theorems speak of a call that has enough of it; the contract reverts when a kernel lacks some (read in the source, not proved).
+- Malformed calldata, and a call with value.
+- The limit of 1,024 stack words. The security of Falcon itself.
+
+## Files
+
+- The arithmetic kernel: `Img`, `Cut`, `RunK`, `Chk`, `Refl`, `ArS`, `FrmS`, `PrdS`, `NrmS`, `Ph*`, `A*` (certificates, on the symbolic executor
+  of `Falcon4x`), `Kern`.
+- The hash-to-point kernel, in `H/`: `R*`, `Chain`, `Fin` (the 24 rounds), `T*`, `S*`, `Cks`, `Abs` (the absorption, any length), `Dmp`, `Smp*`
+  (the sampler, with no bound on the blocks), `Kern`.
+- The contract, in `V/`: `Walks`, `Ent`, `Mid`, `Link`, `Final`, `Wit`, `Vac`, `Jd`, `Kat`.
+
+The whole library takes about an hour on four cores; `Hash*` is about half of it (283 permutations by the kernel of Lean).
